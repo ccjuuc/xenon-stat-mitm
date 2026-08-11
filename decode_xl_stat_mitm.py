@@ -1,0 +1,1008 @@
+"""
+mitmproxy addon:
+- host rewrite via host_map.json (hostname→hostname or hostname→IP)
+- generic decode via decode_rules.json (match + extract + pipeline)
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import ipaddress
+import json
+import os
+import re
+import sys
+import urllib.parse
+import zlib
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from mitmproxy import contentviews, ctx, http
+
+_LOG_ENV = "XL_STAT_DECODE_LOG"
+_HOST_MAP_FILE_ENV = "XL_STAT_HOST_MAP_FILE"
+_DECODE_RULES_FILE_ENV = "XL_STAT_DECODE_RULES_FILE"
+_HOST_MAP_NAME = "host_map.json"
+_DECODE_RULES_NAME = "decode_rules.json"
+
+LOG = Path(
+    os.environ.get(_LOG_ENV)
+    or (Path(__file__).resolve().parent / "xl_stat_decoded.log")
+)
+META_PRETTY = "xl_stat_decoded"
+META_RAW = "xl_stat_data_list_raw"
+META_RULE = "xl_stat_decode_rule"
+META_REQ_REPLACE = "xl_stat_replace_request"
+META_RESP_PRETTY = "xl_stat_resp_decoded"
+META_RESP_RAW = "xl_stat_resp_raw"
+META_RESP_RULE = "xl_stat_resp_decode_rule"
+META_RESP_REPLACE = "xl_stat_replace_response"
+
+_CONTENT_VIEW: contentviews.View | None = None
+
+_DEFAULT_HOST_MAP: dict[str, str] = {
+    "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
+    "api-shoulei-ssl.xunlei.com": "test.api-shoulei-ssl.xunlei.com",
+}
+
+_DEFAULT_DECODE_RULES: list[dict[str, Any]] = [
+    {
+        "name": "xl-stat-data-list",
+        "enabled": True,
+        "match": {
+            "host_contains": ["rcv-x.xunlei.com"],
+            "method": ["POST"],
+        },
+        "extract": {
+            "from": "form",
+            "field": "data_list",
+        },
+        "on": "request",
+        "pipeline": ["urldecode", "base64", "gzip", "json"],
+        "output": {
+            "log": True,
+            "show_decoded": True,
+        },
+    }
+]
+
+_HOST_MAP: dict[str, str] | None = None
+_DECODE_RULES: list[dict[str, Any]] | None = None
+_DECODE_RULES_MTIME: float | None = None
+_DECODE_RULES_PATH: Path | None = None
+
+
+def _exe_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _parse_host_map_obj(obj: object) -> dict[str, str]:
+    if not isinstance(obj, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in obj.items():
+        src = str(k).strip()
+        dst = str(v).strip()
+        if src and dst:
+            out[src] = dst
+    return out
+
+
+def _strip_jsonc(text: str) -> str:
+    """Strip // and /* */ comments and trailing commas (JSONC-lite)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(i + 2, n)
+            continue
+        out.append(ch)
+        i += 1
+    stripped = "".join(out)
+    # trailing commas before } or ]
+    stripped = re.sub(r",(\s*[}\]])", r"\1", stripped)
+    return stripped
+
+
+def _loads_jsonc(text: str) -> Any:
+    return json.loads(_strip_jsonc(text))
+
+
+def _load_json_file(path: Path) -> Any | None:
+    try:
+        # utf-8-sig: tolerate BOM from some Windows editors
+        return _loads_jsonc(path.read_text(encoding="utf-8-sig"))
+    except Exception as e:  # noqa: BLE001
+        ctx.log.warn(f"[config] failed to read {path}: {e}")
+        return None
+
+
+def get_host_map() -> dict[str, str]:
+    global _HOST_MAP
+    if _HOST_MAP is not None:
+        return _HOST_MAP
+
+    candidates: list[Path] = []
+    env_file = (os.environ.get(_HOST_MAP_FILE_ENV) or "").strip()
+    if env_file:
+        candidates.append(Path(env_file))
+    candidates.append(_exe_dir() / _HOST_MAP_NAME)
+    candidates.append(LOG.parent / _HOST_MAP_NAME)
+
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path.resolve()) if path.exists() else str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if path.is_file():
+            obj = _load_json_file(path)
+            if obj is None:
+                continue
+            _HOST_MAP = _parse_host_map_obj(obj)
+            ctx.log.info(f"[host-map] loaded {path} ({len(_HOST_MAP)} entries)")
+            return _HOST_MAP
+
+    _HOST_MAP = dict(_DEFAULT_HOST_MAP)
+    ctx.log.info(f"[host-map] using built-in defaults ({len(_HOST_MAP)} entries)")
+    return _HOST_MAP
+
+
+def _normalize_rules(obj: Any) -> list[dict[str, Any]]:
+    if isinstance(obj, list):
+        rules = obj
+    elif isinstance(obj, dict):
+        rules = obj.get("rules", [])
+    else:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in rules:
+        if not isinstance(item, dict):
+            continue
+        # treat enabled:false / "false" / 0 as disabled
+        enabled = item.get("enabled", True)
+        if enabled is False or enabled == 0 or str(enabled).strip().lower() in (
+            "false",
+            "0",
+            "no",
+            "off",
+        ):
+            continue
+        out.append(item)
+    return out
+
+
+def _decode_rules_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    env_file = (os.environ.get(_DECODE_RULES_FILE_ENV) or "").strip()
+    if env_file:
+        candidates.append(Path(env_file))
+    candidates.append(_exe_dir() / _DECODE_RULES_NAME)
+    candidates.append(LOG.parent / _DECODE_RULES_NAME)
+    return candidates
+
+
+def get_decode_rules() -> list[dict[str, Any]]:
+    global _DECODE_RULES, _DECODE_RULES_MTIME, _DECODE_RULES_PATH
+
+    # Reload when the config file changes (mtime).
+    if _DECODE_RULES is not None and _DECODE_RULES_PATH is not None:
+        try:
+            mtime = _DECODE_RULES_PATH.stat().st_mtime
+        except OSError:
+            mtime = None
+        if mtime is not None and mtime == _DECODE_RULES_MTIME:
+            return _DECODE_RULES
+        _DECODE_RULES = None
+        _DECODE_RULES_MTIME = None
+        _DECODE_RULES_PATH = None
+
+    seen: set[str] = set()
+    for path in _decode_rules_candidates():
+        key = str(path.resolve()) if path.exists() else str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not path.is_file():
+            continue
+        obj = _load_json_file(path)
+        if obj is None:
+            # parse failed — try next candidate instead of using empty rules
+            continue
+        rules = _normalize_rules(obj)
+        _DECODE_RULES = rules
+        _DECODE_RULES_PATH = path
+        try:
+            _DECODE_RULES_MTIME = path.stat().st_mtime
+        except OSError:
+            _DECODE_RULES_MTIME = None
+        ctx.log.info(f"[decode] loaded {path} ({len(rules)} enabled rule(s))")
+        for rule in rules:
+            name = rule.get("name") or "?"
+            side = _rule_side(rule)
+            match = rule.get("match") or {}
+            ctx.log.info(f"[decode]   - {name}/{side} match={match}")
+        return _DECODE_RULES
+
+    _DECODE_RULES = list(_DEFAULT_DECODE_RULES)
+    _DECODE_RULES_PATH = None
+    _DECODE_RULES_MTIME = None
+    ctx.log.info(f"[decode] using built-in defaults ({len(_DECODE_RULES)} rules)")
+    return _DECODE_RULES
+
+
+# ---- host map ----
+
+
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _authority_with_host(authority: str, new_host: str) -> str:
+    if not authority:
+        return new_host
+    if authority.startswith("["):
+        return new_host
+    if ":" in authority:
+        _, _, port = authority.rpartition(":")
+        if port.isdigit():
+            return f"{new_host}:{port}"
+    return new_host
+
+
+def _apply_host_map(flow: http.HTTPFlow) -> None:
+    src = flow.request.pretty_host
+    dst = get_host_map().get(src)
+    if not dst:
+        return
+
+    old_url = flow.request.pretty_url
+    if _is_ip_address(dst):
+        flow.request.host = dst
+        flow.request.headers["Host"] = src
+        if flow.request.authority:
+            flow.request.authority = _authority_with_host(flow.request.authority, src)
+        try:
+            if flow.server_conn is not None:
+                flow.server_conn.sni = src
+        except Exception:  # noqa: BLE001
+            pass
+        flow.metadata["host_map_sni"] = src
+        note = f"host-map {src} → {dst} (IP, Host/SNI kept)"
+    else:
+        flow.request.host = dst
+        flow.request.headers["Host"] = dst
+        if flow.request.authority:
+            auth = flow.request.authority
+            if auth == src or auth.startswith(src + ":"):
+                flow.request.authority = dst + auth[len(src) :]
+        note = f"host-map {src} → {dst}"
+
+    prev = flow.comment or ""
+    flow.comment = f"{note}; {prev}" if prev else note
+    ctx.log.info(f"[host-map] {note} ({old_url})")
+
+
+def tls_start_server(data) -> None:
+    try:
+        client_sni = getattr(getattr(data, "context", None), "client", None)
+        client_sni = getattr(client_sni, "sni", None) if client_sni else None
+        if not client_sni:
+            return
+        dst = get_host_map().get(client_sni)
+        if not dst or not _is_ip_address(dst):
+            return
+        server = getattr(getattr(data, "context", None), "server", None)
+        if server is not None:
+            server.sni = client_sni
+            ctx.log.info(f"[host-map] upstream SNI kept as {client_sni} (connect {dst})")
+    except Exception as e:  # noqa: BLE001
+        ctx.log.warn(f"[host-map] tls_start_server failed: {e}")
+
+
+# ---- generic decode ----
+
+
+def _as_str_list(value: Any) -> list[str]:
+    """Normalize config field to a list of non-empty strings.
+
+    Accepts a string, number, or list/tuple. Numbers (e.g. status 200) become
+    strings so JSON arrays of ints match correctly.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for x in value:
+            if x is None:
+                continue
+            text = str(x).strip()
+            if text:
+                out.append(text)
+        return out
+    if isinstance(value, bool):
+        # avoid str(True) == "True" surprises; booleans are not match values
+        return []
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def _match_contains(value: str, needles: Any) -> bool:
+    items = _as_str_list(needles)
+    if not items:
+        return True
+    # case-sensitive substring match (host/path/url)
+    return any(n in value for n in items)
+
+
+def _match_exact(value: str, expected: Any, *, ignore_case: bool = False) -> bool:
+    items = _as_str_list(expected)
+    if not items:
+        return True
+    if ignore_case:
+        value_l = value.lower()
+        return any(value_l == x.lower() for x in items)
+    return value in items
+
+
+def _match_regex(value: str, patterns: Any) -> bool:
+    items = _as_str_list(patterns)
+    if not items:
+        return True
+    for pattern in items:
+        try:
+            if re.search(pattern, value) is not None:
+                return True
+        except re.error as e:
+            ctx.log.warn(f"[decode] invalid regex {pattern!r}: {e}")
+    return False
+
+
+def _rule_side(rule: dict[str, Any]) -> str:
+    """request (default) | response."""
+    side = str(rule.get("on") or rule.get("side") or "request").strip().lower()
+    if side in ("resp", "response", "res"):
+        return "response"
+    return "request"
+
+
+def _rule_matches(flow: http.HTTPFlow, rule: dict[str, Any], *, side: str) -> bool:
+    match = rule.get("match") or {}
+    if not isinstance(match, dict):
+        return False
+
+    host = flow.request.pretty_host or ""
+    path = flow.request.path or ""
+    method = (flow.request.method or "").upper()
+    url = flow.request.pretty_url or ""
+
+    methods = [m.upper() for m in _as_str_list(match.get("method"))]
+    if methods and method not in methods:
+        return False
+
+    if not _match_contains(host, match.get("host_contains")):
+        return False
+    if not _match_exact(host, match.get("host_exact")):
+        return False
+    if not _match_regex(host, match.get("host_regex")):
+        return False
+
+    if not _match_contains(path, match.get("path_contains")):
+        return False
+    if not _match_regex(path, match.get("path_regex")):
+        return False
+
+    if not _match_contains(url, match.get("url_contains")):
+        return False
+    if not _match_regex(url, match.get("url_regex")):
+        return False
+
+    # status only meaningful for response rules
+    status_cfg = match.get("status")
+    if status_cfg is None:
+        status_cfg = match.get("status_code")
+    statuses = _as_str_list(status_cfg)
+    if statuses:
+        if side != "response" or flow.response is None:
+            return False
+        code = str(flow.response.status_code)
+        if code not in statuses:
+            return False
+
+    return True
+
+
+def _message_for_side(flow: http.HTTPFlow, side: str):
+    if side == "response":
+        return flow.response
+    return flow.request
+
+
+def _json_field(text: str, field: str) -> str | None:
+    if not text.strip():
+        return None
+    try:
+        obj = json.loads(text)
+    except Exception:  # noqa: BLE001
+        return None
+    if not field:
+        return text
+    cur: Any = obj
+    for part in field.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    if cur is None:
+        return None
+    return cur if isinstance(cur, str) else json.dumps(cur, ensure_ascii=False)
+
+
+def _extract_value(
+    flow: http.HTTPFlow, extract: dict[str, Any], *, side: str
+) -> str | None:
+    if not isinstance(extract, dict):
+        return None
+    source = str(extract.get("from") or "form").strip().lower()
+    field = str(extract.get("field") or "").strip()
+    header = str(extract.get("header") or field).strip()
+    msg = _message_for_side(flow, side)
+    if msg is None:
+        return None
+
+    if source == "form":
+        if not field:
+            return None
+        if side == "request":
+            form = flow.request.urlencoded_form
+            if form is not None and field in form:
+                return form[field]
+        text = msg.get_text(strict=False) or ""
+        qs = urllib.parse.parse_qs(text, keep_blank_values=True)
+        values = qs.get(field) or []
+        return values[0] if values else None
+
+    if source == "query":
+        # query always comes from the request URL
+        if not field:
+            return None
+        values = flow.request.query.get_all(field)
+        if values:
+            return values[0]
+        return None
+
+    if source == "header":
+        if not header:
+            return None
+        return msg.headers.get(header)
+
+    if source == "json":
+        text = msg.get_text(strict=False) or ""
+        return _json_field(text, field)
+
+    if source == "body":
+        text = msg.get_text(strict=False)
+        return text if text else None
+
+    ctx.log.warn(f"[decode] unknown extract.from={source!r}")
+    return None
+
+
+def _set_message_text(msg, text: str) -> None:
+    msg.set_text(text)
+    stripped = text.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        msg.headers["content-type"] = "application/json; charset=utf-8"
+    if "content-length" in msg.headers:
+        del msg.headers["content-length"]
+    if "content-encoding" in msg.headers:
+        del msg.headers["content-encoding"]
+
+
+def _as_bytes(value: str | bytes) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    return value.encode("utf-8", errors="surrogateescape")
+
+
+def _as_text(value: str | bytes) -> str:
+    if isinstance(value, str):
+        return value
+    return value.decode("utf-8", errors="replace")
+
+
+def _decode_material(spec: Any, *, name: str) -> bytes:
+    """Decode key/iv/tag material.
+
+    Accepts:
+      - "plain-text"                 (utf-8)
+      - "hex:deadbeef"
+      - "base64:...." / "b64:...."
+      - "utf8:...." / "raw:...."
+      - "env:VAR_NAME"               (read from env; may also use hex:/base64: prefix)
+      - {"encoding":"hex","value":"..."} / {"hex":"..."} / {"base64":"..."}
+    """
+    if spec is None:
+        raise ValueError(f"{name} is required")
+
+    if isinstance(spec, dict):
+        if "hex" in spec:
+            return bytes.fromhex(str(spec["hex"]).strip())
+        if "base64" in spec or "b64" in spec:
+            raw = str(spec.get("base64") or spec.get("b64") or "").strip()
+            return base64.b64decode(raw)
+        encoding = str(spec.get("encoding") or "utf8").strip().lower()
+        value = spec.get("value")
+        if value is None:
+            raise ValueError(f"{name}.value is required")
+        return _decode_material(f"{encoding}:{value}", name=name)
+
+    text = str(spec)
+    if text.startswith("env:"):
+        env_name = text[4:]
+        env_val = os.environ.get(env_name)
+        if env_val is None:
+            raise ValueError(f"{name}: env var {env_name!r} is not set")
+        return _decode_material(env_val, name=name)
+
+    lower = text.lower()
+    if lower.startswith("hex:"):
+        return bytes.fromhex(text[4:].strip())
+    if lower.startswith("base64:") or lower.startswith("b64:"):
+        raw = text.split(":", 1)[1].strip()
+        pad = (-len(raw)) % 4
+        if pad:
+            raw += "=" * pad
+        return base64.b64decode(raw)
+    if lower.startswith("utf8:") or lower.startswith("raw:"):
+        return text.split(":", 1)[1].encode("utf-8", errors="surrogateescape")
+
+    return text.encode("utf-8", errors="surrogateescape")
+
+
+def _pkcs7_unpad(data: bytes, block_size: int = 16) -> bytes:
+    if not data:
+        raise ValueError("empty data for pkcs7 unpad")
+    pad = data[-1]
+    if pad < 1 or pad > block_size or data[-pad:] != bytes([pad]) * pad:
+        raise ValueError("invalid pkcs7 padding")
+    return data[:-pad]
+
+
+def _unpad(data: bytes, padding: str, block_size: int) -> bytes:
+    name = (padding or "pkcs7").strip().lower()
+    if name in ("none", "raw", "no", ""):
+        return data
+    if name in ("pkcs7", "pkcs5"):
+        return _pkcs7_unpad(data, block_size)
+    if name in ("zero", "zeros", "null"):
+        return data.rstrip(b"\x00")
+    raise ValueError(f"unknown padding: {padding!r}")
+
+
+def _normalize_step(step: Any) -> tuple[str, dict[str, Any]]:
+    """Return (op_name, params). Supports string or object steps."""
+    if isinstance(step, str):
+        return step.strip().lower(), {}
+    if not isinstance(step, dict):
+        raise ValueError(f"pipeline step must be string or object, got {type(step).__name__}")
+
+    if "op" in step:
+        op = str(step["op"]).strip().lower()
+        params = {k: v for k, v in step.items() if k != "op"}
+        return op, params
+
+    # shorthand: {"aes": {...}} / {"aes": true} / {"xor": {"key": "..."}}
+    if len(step) == 1:
+        op, params = next(iter(step.items()))
+        op = str(op).strip().lower()
+        if params is True or params is None:
+            return op, {}
+        if isinstance(params, dict):
+            return op, params
+        raise ValueError(f"pipeline step {op!r} params must be object")
+
+    raise ValueError(f"pipeline object step needs 'op' or single key, got keys={list(step)}")
+
+
+def _aes_decrypt(data: bytes, params: dict[str, Any]) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    mode_name = str(params.get("mode") or "cbc").strip().lower()
+    key = _decode_material(params.get("key"), name="aes.key")
+    if len(key) not in (16, 24, 32):
+        raise ValueError(f"aes.key length must be 16/24/32, got {len(key)}")
+
+    if mode_name == "ecb":
+        decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+        pt = decryptor.update(data) + decryptor.finalize()
+        return _unpad(pt, str(params.get("padding") or "pkcs7"), 16)
+
+    iv = _decode_material(params.get("iv") or params.get("nonce"), name="aes.iv")
+
+    if mode_name == "cbc":
+        if len(iv) != 16:
+            raise ValueError(f"aes.cbc iv must be 16 bytes, got {len(iv)}")
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        pt = decryptor.update(data) + decryptor.finalize()
+        return _unpad(pt, str(params.get("padding") or "pkcs7"), 16)
+
+    if mode_name == "cfb":
+        if len(iv) != 16:
+            raise ValueError(f"aes.cfb iv must be 16 bytes, got {len(iv)}")
+        decryptor = Cipher(algorithms.AES(key), modes.CFB(iv)).decryptor()
+        return decryptor.update(data) + decryptor.finalize()
+
+    if mode_name == "ofb":
+        if len(iv) != 16:
+            raise ValueError(f"aes.ofb iv must be 16 bytes, got {len(iv)}")
+        decryptor = Cipher(algorithms.AES(key), modes.OFB(iv)).decryptor()
+        return decryptor.update(data) + decryptor.finalize()
+
+    if mode_name == "ctr":
+        if len(iv) != 16:
+            raise ValueError(f"aes.ctr nonce/iv must be 16 bytes, got {len(iv)}")
+        decryptor = Cipher(algorithms.AES(key), modes.CTR(iv)).decryptor()
+        return decryptor.update(data) + decryptor.finalize()
+
+    if mode_name == "gcm":
+        tag_len = int(params.get("tag_len") or 16)
+        if "tag" in params:
+            tag = _decode_material(params.get("tag"), name="aes.tag")
+            ciphertext = data
+        else:
+            if len(data) < tag_len:
+                raise ValueError("aes.gcm ciphertext too short for tag")
+            ciphertext, tag = data[:-tag_len], data[-tag_len:]
+        if len(iv) not in (12, 16) and not (8 <= len(iv) <= 128):
+            # cryptography accepts various nonce lengths; prefer 12
+            pass
+        decryptor = Cipher(algorithms.AES(key), modes.GCM(iv, tag)).decryptor()
+        aad = params.get("aad")
+        if aad is not None:
+            decryptor.authenticate_additional_data(_decode_material(aad, name="aes.aad"))
+        return decryptor.update(ciphertext) + decryptor.finalize()
+
+    raise ValueError(f"unsupported aes mode: {mode_name!r} (ecb/cbc/cfb/ofb/ctr/gcm)")
+
+
+def _des3_decrypt(data: bytes, params: dict[str, Any]) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, modes
+
+    try:
+        from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
+    except ImportError:  # pragma: no cover
+        from cryptography.hazmat.primitives.ciphers.algorithms import TripleDES  # type: ignore
+
+    mode_name = str(params.get("mode") or "cbc").strip().lower()
+    key = _decode_material(params.get("key"), name="des3.key")
+    if len(key) not in (16, 24):
+        raise ValueError(f"des3.key length must be 16/24, got {len(key)}")
+    algo = TripleDES(key)
+    block = 8
+
+    if mode_name == "ecb":
+        decryptor = Cipher(algo, modes.ECB()).decryptor()
+        pt = decryptor.update(data) + decryptor.finalize()
+        return _unpad(pt, str(params.get("padding") or "pkcs7"), block)
+
+    iv = _decode_material(params.get("iv"), name="des3.iv")
+    if len(iv) != 8:
+        raise ValueError(f"des3.iv must be 8 bytes, got {len(iv)}")
+    if mode_name != "cbc":
+        raise ValueError(f"unsupported des3 mode: {mode_name!r} (ecb/cbc)")
+    decryptor = Cipher(algo, modes.CBC(iv)).decryptor()
+    pt = decryptor.update(data) + decryptor.finalize()
+    return _unpad(pt, str(params.get("padding") or "pkcs7"), block)
+
+
+def _rc4_decrypt(data: bytes, params: dict[str, Any]) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher
+
+    try:
+        from cryptography.hazmat.decrepit.ciphers.algorithms import ARC4
+    except ImportError:  # pragma: no cover
+        from cryptography.hazmat.primitives.ciphers.algorithms import ARC4  # type: ignore
+
+    key = _decode_material(params.get("key"), name="rc4.key")
+    if not key:
+        raise ValueError("rc4.key is empty")
+    decryptor = Cipher(ARC4(key), mode=None).decryptor()
+    return decryptor.update(data) + decryptor.finalize()
+
+
+def _xor_crypt(data: bytes, params: dict[str, Any]) -> bytes:
+    key = _decode_material(params.get("key"), name="xor.key")
+    if not key:
+        raise ValueError("xor.key is empty")
+    out = bytearray(len(data))
+    klen = len(key)
+    for i, b in enumerate(data):
+        out[i] = b ^ key[i % klen]
+    return bytes(out)
+
+
+def _pipeline_step(step: Any, value: str | bytes) -> str | bytes:
+    name, params = _normalize_step(step)
+    if not name or name in ("identity", "none"):
+        return value
+
+    if name in ("urldecode", "unquote"):
+        return urllib.parse.unquote(_as_text(value))
+    if name in ("urldecode_plus", "unquote_plus"):
+        return urllib.parse.unquote_plus(_as_text(value))
+    if name == "urlencode":
+        return urllib.parse.quote(_as_text(value), safe="")
+    if name == "strip":
+        return _as_text(value).strip()
+
+    if name in ("base64", "b64"):
+        raw = _as_text(value).strip()
+        # tolerate url-safe / missing padding
+        raw = raw.replace("-", "+").replace("_", "/")
+        pad = (-len(raw)) % 4
+        if pad:
+            raw += "=" * pad
+        return base64.b64decode(raw)
+    if name in ("base64url", "b64url"):
+        raw = _as_text(value).strip()
+        pad = (-len(raw)) % 4
+        if pad:
+            raw += "=" * pad
+        return base64.urlsafe_b64decode(raw)
+
+    if name in ("hex", "unhex", "hex_decode"):
+        text = _as_text(value).strip()
+        if text.lower().startswith("0x"):
+            text = text[2:]
+        text = re.sub(r"[\s:]", "", text)
+        return bytes.fromhex(text)
+    if name in ("hex_encode", "to_hex"):
+        return _as_bytes(value).hex()
+
+    if name in ("gzip", "gunzip"):
+        return gzip.decompress(_as_bytes(value))
+    if name in ("zlib", "inflate"):
+        data = _as_bytes(value)
+        try:
+            return zlib.decompress(data)
+        except zlib.error:
+            return zlib.decompress(data, -zlib.MAX_WBITS)
+
+    if name in ("utf8", "decode_utf8", "text"):
+        return _as_text(value)
+
+    if name in ("json", "json_pretty"):
+        text = _as_text(value)
+        obj = json.loads(text)
+        return json.dumps(obj, ensure_ascii=False, indent=2)
+
+    if name == "json_compact":
+        text = _as_text(value)
+        obj = json.loads(text)
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+    if name in ("aes", "aes_decrypt"):
+        return _aes_decrypt(_as_bytes(value), params)
+
+    if name in ("des", "des_decrypt"):
+        raise ValueError("single-DES is unsupported; use op=des3 (3DES) instead")
+
+    if name in ("des3", "3des", "triple_des"):
+        return _des3_decrypt(_as_bytes(value), params)
+
+    if name in ("rc4", "arc4"):
+        return _rc4_decrypt(_as_bytes(value), params)
+
+    if name in ("xor", "xor_decrypt"):
+        return _xor_crypt(_as_bytes(value), params)
+
+    raise ValueError(f"unknown pipeline step: {name!r}")
+
+
+def _run_pipeline(raw: str, pipeline: list[Any]) -> str:
+    value: str | bytes = raw
+    for step in pipeline:
+        value = _pipeline_step(step, value)
+    return _as_text(value)
+
+
+def _want_show_decoded(output: dict[str, Any]) -> bool:
+    """Whether to show decoded text in mitmweb (never changes real traffic)."""
+    if "show_decoded" in output:
+        return bool(output.get("show_decoded"))
+    return True
+
+
+class _XlDecodedView(contentviews.View):
+    """Show decoded response text in mitmweb without changing bytes sent to client."""
+
+    name = "xl-decoded"
+
+    def __call__(self, data, *, flow=None, http_message=None, **_unknown):
+        if not flow or http_message is None:
+            return None
+        if flow.response is not http_message:
+            return None
+        pretty = flow.metadata.get(META_RESP_PRETTY)
+        if not pretty:
+            return None
+        rule = flow.metadata.get(META_RESP_RULE) or "rule"
+        return f"xl-decoded[{rule}]", contentviews.format_text(pretty)
+
+    def render_priority(self, data, *, flow=None, http_message=None, **_unknown) -> float:
+        if (
+            flow
+            and http_message is not None
+            and flow.response is http_message
+            and flow.metadata.get(META_RESP_REPLACE)
+            and flow.metadata.get(META_RESP_PRETTY)
+        ):
+            return 100
+        return 0
+
+
+def load(_loader) -> None:
+    """Register contentview; must never raise or the whole addon is disabled."""
+    global _CONTENT_VIEW
+    try:
+        if _CONTENT_VIEW is None:
+            _CONTENT_VIEW = _XlDecodedView()
+            try:
+                contentviews.add(_CONTENT_VIEW)
+            except ValueError:
+                pass
+        ctx.log.info("[decode] contentview xl-decoded registered (response display-only)")
+        # Eager-load rules so startup log shows whether config is visible.
+        get_decode_rules()
+    except Exception as e:  # noqa: BLE001
+        try:
+            ctx.log.warn(f"[decode] load() non-fatal error: {e}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def done() -> None:
+    global _CONTENT_VIEW
+    if _CONTENT_VIEW is not None:
+        try:
+            contentviews.remove(_CONTENT_VIEW)
+        except Exception:  # noqa: BLE001
+            pass
+        _CONTENT_VIEW = None
+
+
+def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
+    for rule in get_decode_rules():
+        if _rule_side(rule) != side:
+            continue
+        if not _rule_matches(flow, rule, side=side):
+            continue
+
+        extract = rule.get("extract") or {}
+        raw = _extract_value(
+            flow, extract if isinstance(extract, dict) else {}, side=side
+        )
+        if raw is None or raw == "":
+            name = str(rule.get("name") or "rule")
+            ctx.log.warn(
+                f"[decode] {name}/{side} matched {flow.request.pretty_url} "
+                f"but extract empty (from={extract!r})"
+            )
+            continue
+
+        pipeline = rule.get("pipeline") or []
+        if not isinstance(pipeline, list):
+            pipeline = []
+
+        name = str(rule.get("name") or "rule")
+        try:
+            decoded = _run_pipeline(raw, pipeline)
+        except Exception as e:  # noqa: BLE001
+            decoded = f"<decode failed ({name}): {e}>"
+            ctx.log.warn(f"[decode] {name} failed: {e}")
+
+        output = rule.get("output") or {}
+        if not isinstance(output, dict):
+            output = {}
+
+        do_log = output.get("log", True)
+        do_display = _want_show_decoded(output)
+
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        block = (
+            f"======== {stamp} [{name}/{side}] {flow.request.pretty_url} ========\n"
+            f"{decoded}\n\n"
+        )
+
+        if do_display:
+            if side == "request":
+                # Defer request-body UI rewrite until response arrives, so the
+                # original ciphertext is still forwarded upstream.
+                flow.metadata[META_RAW] = raw
+                flow.metadata[META_PRETTY] = decoded
+                flow.metadata[META_RULE] = name
+                flow.metadata[META_REQ_REPLACE] = True
+            else:
+                # Display-only via contentview; keep original response bytes for client.
+                flow.metadata[META_RESP_RAW] = raw
+                flow.metadata[META_RESP_PRETTY] = decoded
+                flow.metadata[META_RESP_RULE] = name
+                flow.metadata[META_RESP_REPLACE] = True
+                ctx.log.info(f"[decode] response display prepared ({name}, client untouched)")
+
+        note = f"decode[{name}/{side}] ({len(decoded)} chars)"
+        if do_display:
+            note += (
+                " → response display only"
+                if side == "response"
+                else " → request display after response"
+            )
+        if do_log:
+            note += f" / {LOG.name}"
+        prev = flow.comment or ""
+        flow.comment = f"{note}; {prev}" if prev else note
+
+        if do_log:
+            ctx.log.info(f"[decode] {name}/{side} → {LOG}")
+            with LOG.open("a", encoding="utf-8") as f:
+                f.write(block)
+        else:
+            ctx.log.info(f"[decode] {name}/{side} matched (log disabled)")
+
+        # first matching rule for this side wins
+        return
+
+
+def request(flow: http.HTTPFlow) -> None:
+    _apply_host_map(flow)
+    _apply_decode_rules(flow, side="request")
+
+
+def response(flow: http.HTTPFlow) -> None:
+    # 1) request-side: rewrite Request pane in mitmweb for readability
+    #    (request already sent upstream — display only)
+    if flow.metadata.get(META_REQ_REPLACE) or flow.metadata.get(META_PRETTY):
+        pretty = flow.metadata.get(META_PRETTY)
+        if pretty:
+            _set_message_text(flow.request, pretty)
+            rule = flow.metadata.get(META_RULE) or "?"
+            ctx.log.info(f"[decode] mitmweb request body display replaced ({rule})")
+
+    # 2) response-side: decode for log + mitmweb contentview (client gets original)
+    _apply_decode_rules(flow, side="response")
