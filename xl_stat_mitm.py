@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import io
 import json
 import os
 import re
@@ -126,6 +127,10 @@ DEFAULT_ENV_MAP: dict[str, str] = {
 }
 
 # Built-in decode rules (also shipped as decode_rules.json next to exe).
+DEFAULT_MAX_INPUT_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+DEFAULT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
+DEFAULT_LOG_BACKUPS = 3
 DEFAULT_DECODE_RULES: dict = {
     "rules": [
         {
@@ -133,7 +138,7 @@ DEFAULT_DECODE_RULES: dict = {
             "enabled": True,
             "on": "request",
             "match": {
-                "host_contains": ["rcv-x.xunlei.com"],
+                "host_exact": ["rcv-x.xunlei.com"],
                 "method": ["POST"],
             },
             "extract": {
@@ -144,6 +149,12 @@ DEFAULT_DECODE_RULES: dict = {
             "output": {
                 "log": True,
                 "show_decoded": True,
+            },
+            "limits": {
+                "max_input_bytes": DEFAULT_MAX_INPUT_BYTES,
+                "max_output_bytes": DEFAULT_MAX_OUTPUT_BYTES,
+                "log_rotate_bytes": DEFAULT_LOG_ROTATE_BYTES,
+                "log_backups": DEFAULT_LOG_BACKUPS,
             },
         }
     ]
@@ -662,6 +673,22 @@ def _start_mitm_background(port: int, web_port: int) -> subprocess.Popen:
     return subprocess.Popen(cmd, **kwargs)
 
 
+def _mitm_runtime_args(port: int) -> list[str]:
+    """Shared mitmproxy options for web/dump modes."""
+    return [
+        "-p",
+        str(port),
+        "-s",
+        str(ADDON),
+        "--set",
+        "ssl_insecure=true",
+        "--set",
+        # Host rewrites happen in the request hook. Lazy connections prevent
+        # mitmproxy from connecting to the original HTTPS host before that hook.
+        "connection_strategy=lazy",
+    ]
+
+
 def _run_mitmweb_fg(port: int, web_port: int) -> None:
     _ensure_mitmproxy()
     if not ADDON.is_file():
@@ -675,12 +702,7 @@ def _run_mitmweb_fg(port: int, web_port: int) -> None:
 
     sys.argv = [
         "mitmweb",
-        "-p",
-        str(port),
-        "-s",
-        str(ADDON),
-        "--set",
-        "ssl_insecure=true",
+        *_mitm_runtime_args(port),
         "--set",
         f"web_port={web_port}",
         "--set",
@@ -844,15 +866,7 @@ def cmd_dump(args: argparse.Namespace) -> None:
     os.environ["XL_STAT_DECODE_LOG"] = str(LOG)
     from mitmproxy.tools.main import mitmdump
 
-    sys.argv = [
-        "mitmdump",
-        "-p",
-        str(args.port),
-        "-s",
-        str(ADDON),
-        "--set",
-        "ssl_insecure=true",
-    ]
+    sys.argv = ["mitmdump", *_mitm_runtime_args(args.port)]
     print(f"mitmdump on {args.port}, log → {LOG}")
     mitmdump()
 
@@ -879,9 +893,21 @@ def decode_data_list(raw: str) -> str:
             raw = m.group(1)
     if "H4sI" not in raw:
         raise ValueError("not a data_list payload (missing H4sI)")
+    input_size = len(raw.encode("utf-8", errors="surrogateescape"))
+    if input_size > DEFAULT_MAX_INPUT_BYTES:
+        raise ValueError(
+            "data_list input exceeds limit "
+            f"({input_size} > {DEFAULT_MAX_INPUT_BYTES} bytes)"
+        )
     b64 = urllib.parse.unquote(raw)
     data = base64.b64decode(b64)
-    text = gzip.decompress(data).decode("utf-8")
+    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+        decoded = stream.read(DEFAULT_MAX_OUTPUT_BYTES + 1)
+    if len(decoded) > DEFAULT_MAX_OUTPUT_BYTES:
+        raise ValueError(
+            f"gzip output exceeds limit ({DEFAULT_MAX_OUTPUT_BYTES} bytes)"
+        )
+    text = decoded.decode("utf-8")
     try:
         return json.dumps(json.loads(text), ensure_ascii=False, indent=2)
     except json.JSONDecodeError:

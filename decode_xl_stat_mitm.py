@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import io
 import ipaddress
 import json
 import os
@@ -31,6 +32,10 @@ LOG = Path(
     os.environ.get(_LOG_ENV)
     or (Path(__file__).resolve().parent / "xl_stat_decoded.log")
 )
+DEFAULT_MAX_INPUT_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+DEFAULT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
+DEFAULT_LOG_BACKUPS = 3
 META_PRETTY = "xl_stat_decoded"
 META_RAW = "xl_stat_data_list_raw"
 META_RULE = "xl_stat_decode_rule"
@@ -52,7 +57,7 @@ _DEFAULT_DECODE_RULES: list[dict[str, Any]] = [
         "name": "xl-stat-data-list",
         "enabled": True,
         "match": {
-            "host_contains": ["rcv-x.xunlei.com"],
+            "host_exact": ["rcv-x.xunlei.com"],
             "method": ["POST"],
         },
         "extract": {
@@ -64,6 +69,12 @@ _DEFAULT_DECODE_RULES: list[dict[str, Any]] = [
         "output": {
             "log": True,
             "show_decoded": True,
+        },
+        "limits": {
+            "max_input_bytes": DEFAULT_MAX_INPUT_BYTES,
+            "max_output_bytes": DEFAULT_MAX_OUTPUT_BYTES,
+            "log_rotate_bytes": DEFAULT_LOG_ROTATE_BYTES,
+            "log_backups": DEFAULT_LOG_BACKUPS,
         },
     }
 ]
@@ -417,7 +428,7 @@ def _rule_matches(flow: http.HTTPFlow, rule: dict[str, Any], *, side: str) -> bo
 
     if not _match_contains(host, match.get("host_contains")):
         return False
-    if not _match_exact(host, match.get("host_exact")):
+    if not _match_exact(host, match.get("host_exact"), ignore_case=True):
         return False
     if not _match_regex(host, match.get("host_regex")):
         return False
@@ -523,17 +534,6 @@ def _extract_value(
     return None
 
 
-def _set_message_text(msg, text: str) -> None:
-    msg.set_text(text)
-    stripped = text.lstrip()
-    if stripped.startswith("{") or stripped.startswith("["):
-        msg.headers["content-type"] = "application/json; charset=utf-8"
-    if "content-length" in msg.headers:
-        del msg.headers["content-length"]
-    if "content-encoding" in msg.headers:
-        del msg.headers["content-encoding"]
-
-
 def _as_bytes(value: str | bytes) -> bytes:
     if isinstance(value, bytes):
         return value
@@ -544,6 +544,59 @@ def _as_text(value: str | bytes) -> str:
     if isinstance(value, str):
         return value
     return value.decode("utf-8", errors="replace")
+
+
+def _value_size(value: str | bytes) -> int:
+    if isinstance(value, bytes):
+        return len(value)
+    return len(value.encode("utf-8", errors="surrogateescape"))
+
+
+def _ensure_size(value: str | bytes, limit: int, *, label: str) -> None:
+    size = _value_size(value)
+    if size > limit:
+        raise ValueError(f"{label} exceeds limit ({size} > {limit} bytes)")
+
+
+def _limit_value(
+    limits: dict[str, Any], name: str, default: int, *, minimum: int = 1
+) -> int:
+    try:
+        value = int(limits.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
+def _gzip_decompress_limited(data: bytes, limit: int) -> bytes:
+    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+        out = stream.read(limit + 1)
+    if len(out) > limit:
+        raise ValueError(f"gzip output exceeds limit ({limit} bytes)")
+    return out
+
+
+def _zlib_decompress_limited(data: bytes, wbits: int, limit: int) -> bytes:
+    decompressor = zlib.decompressobj(wbits)
+    out = bytearray()
+    pending = data
+    while pending:
+        remaining = limit + 1 - len(out)
+        chunk = decompressor.decompress(pending, remaining)
+        out.extend(chunk)
+        if len(out) > limit:
+            raise ValueError(f"zlib output exceeds limit ({limit} bytes)")
+        next_pending = decompressor.unconsumed_tail
+        if next_pending == pending and not chunk:
+            raise zlib.error("decompressor made no progress")
+        pending = next_pending
+
+    out.extend(decompressor.flush(limit + 1 - len(out)))
+    if len(out) > limit:
+        raise ValueError(f"zlib output exceeds limit ({limit} bytes)")
+    if not decompressor.eof:
+        raise zlib.error("incomplete or truncated stream")
+    return bytes(out)
 
 
 def _decode_material(spec: Any, *, name: str) -> bytes:
@@ -757,7 +810,9 @@ def _xor_crypt(data: bytes, params: dict[str, Any]) -> bytes:
     return bytes(out)
 
 
-def _pipeline_step(step: Any, value: str | bytes) -> str | bytes:
+def _pipeline_step(
+    step: Any, value: str | bytes, *, max_output_bytes: int
+) -> str | bytes:
     name, params = _normalize_step(step)
     if not name or name in ("identity", "none"):
         return value
@@ -796,13 +851,13 @@ def _pipeline_step(step: Any, value: str | bytes) -> str | bytes:
         return _as_bytes(value).hex()
 
     if name in ("gzip", "gunzip"):
-        return gzip.decompress(_as_bytes(value))
+        return _gzip_decompress_limited(_as_bytes(value), max_output_bytes)
     if name in ("zlib", "inflate"):
         data = _as_bytes(value)
         try:
-            return zlib.decompress(data)
+            return _zlib_decompress_limited(data, zlib.MAX_WBITS, max_output_bytes)
         except zlib.error:
-            return zlib.decompress(data, -zlib.MAX_WBITS)
+            return _zlib_decompress_limited(data, -zlib.MAX_WBITS, max_output_bytes)
 
     if name in ("utf8", "decode_utf8", "text"):
         return _as_text(value)
@@ -835,10 +890,19 @@ def _pipeline_step(step: Any, value: str | bytes) -> str | bytes:
     raise ValueError(f"unknown pipeline step: {name!r}")
 
 
-def _run_pipeline(raw: str, pipeline: list[Any]) -> str:
+def _run_pipeline(
+    raw: str, pipeline: list[Any], *, max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+) -> str:
     value: str | bytes = raw
+    _ensure_size(value, max_output_bytes, label="pipeline value")
     for step in pipeline:
-        value = _pipeline_step(step, value)
+        value = _pipeline_step(step, value, max_output_bytes=max_output_bytes)
+        name, _params = _normalize_step(step)
+        _ensure_size(
+            value,
+            max_output_bytes,
+            label=f"pipeline output after {name or 'step'}",
+        )
     return _as_text(value)
 
 
@@ -850,26 +914,38 @@ def _want_show_decoded(output: dict[str, Any]) -> bool:
 
 
 class _XlDecodedView(contentviews.View):
-    """Show decoded response text in mitmweb without changing bytes sent to client."""
+    """Show decoded request/response text without mutating captured messages."""
 
     name = "xl-decoded"
 
     def __call__(self, data, *, flow=None, http_message=None, **_unknown):
         if not flow or http_message is None:
             return None
-        if flow.response is not http_message:
+        if flow.request is http_message:
+            pretty = flow.metadata.get(META_PRETTY)
+            rule = flow.metadata.get(META_RULE) or "rule"
+            side = "request"
+        elif flow.response is http_message:
+            pretty = flow.metadata.get(META_RESP_PRETTY)
+            rule = flow.metadata.get(META_RESP_RULE) or "rule"
+            side = "response"
+        else:
             return None
-        pretty = flow.metadata.get(META_RESP_PRETTY)
         if not pretty:
             return None
-        rule = flow.metadata.get(META_RESP_RULE) or "rule"
-        return f"xl-decoded[{rule}]", contentviews.format_text(pretty)
+        return f"xl-decoded[{rule}/{side}]", contentviews.format_text(pretty)
 
-    def render_priority(self, data, *, flow=None, http_message=None, **_unknown) -> float:
+    def render_priority(
+        self, data, *, flow=None, http_message=None, **_unknown
+    ) -> float:
+        if not flow or http_message is None:
+            return 0
         if (
-            flow
-            and http_message is not None
-            and flow.response is http_message
+            flow.request is http_message
+            and flow.metadata.get(META_REQ_REPLACE)
+            and flow.metadata.get(META_PRETTY)
+        ) or (
+            flow.response is http_message
             and flow.metadata.get(META_RESP_REPLACE)
             and flow.metadata.get(META_RESP_PRETTY)
         ):
@@ -887,7 +963,7 @@ def load(_loader) -> None:
                 contentviews.add(_CONTENT_VIEW)
             except ValueError:
                 pass
-        ctx.log.info("[decode] contentview xl-decoded registered (response display-only)")
+        ctx.log.info("[decode] contentview xl-decoded registered (display-only)")
         # Eager-load rules so startup log shows whether config is visible.
         get_decode_rules()
     except Exception as e:  # noqa: BLE001
@@ -905,6 +981,32 @@ def done() -> None:
         except Exception:  # noqa: BLE001
             pass
         _CONTENT_VIEW = None
+
+
+def _rotate_log_if_needed(
+    incoming_bytes: int, *, rotate_bytes: int, backups: int
+) -> None:
+    if not LOG.is_file() or LOG.stat().st_size + incoming_bytes <= rotate_bytes:
+        return
+
+    if backups == 0:
+        LOG.unlink()
+        return
+
+    for index in range(backups, 1, -1):
+        src = LOG.with_name(f"{LOG.name}.{index - 1}")
+        if src.is_file():
+            os.replace(src, LOG.with_name(f"{LOG.name}.{index}"))
+    os.replace(LOG, LOG.with_name(f"{LOG.name}.1"))
+
+
+def _append_log(block: str, *, rotate_bytes: int, backups: int) -> None:
+    encoded_size = len(block.encode("utf-8", errors="replace"))
+    _rotate_log_if_needed(
+        encoded_size, rotate_bytes=rotate_bytes, backups=backups
+    )
+    with LOG.open("a", encoding="utf-8") as file:
+        file.write(block)
 
 
 def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
@@ -930,9 +1032,28 @@ def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
         if not isinstance(pipeline, list):
             pipeline = []
 
+        limits = rule.get("limits") or {}
+        if not isinstance(limits, dict):
+            limits = {}
+        max_input_bytes = _limit_value(
+            limits, "max_input_bytes", DEFAULT_MAX_INPUT_BYTES
+        )
+        max_output_bytes = _limit_value(
+            limits, "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES
+        )
+        log_rotate_bytes = _limit_value(
+            limits, "log_rotate_bytes", DEFAULT_LOG_ROTATE_BYTES
+        )
+        log_backups = _limit_value(
+            limits, "log_backups", DEFAULT_LOG_BACKUPS, minimum=0
+        )
+
         name = str(rule.get("name") or "rule")
         try:
-            decoded = _run_pipeline(raw, pipeline)
+            _ensure_size(raw, max_input_bytes, label="extracted input")
+            decoded = _run_pipeline(
+                raw, pipeline, max_output_bytes=max_output_bytes
+            )
         except Exception as e:  # noqa: BLE001
             decoded = f"<decode failed ({name}): {e}>"
             ctx.log.warn(f"[decode] {name} failed: {e}")
@@ -952,12 +1073,14 @@ def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
 
         if do_display:
             if side == "request":
-                # Defer request-body UI rewrite until response arrives, so the
-                # original ciphertext is still forwarded upstream.
+                # Content view only: preserve the original request for export/replay.
                 flow.metadata[META_RAW] = raw
                 flow.metadata[META_PRETTY] = decoded
                 flow.metadata[META_RULE] = name
                 flow.metadata[META_REQ_REPLACE] = True
+                ctx.log.info(
+                    f"[decode] request display prepared ({name}, flow untouched)"
+                )
             else:
                 # Display-only via contentview; keep original response bytes for client.
                 flow.metadata[META_RESP_RAW] = raw
@@ -968,20 +1091,22 @@ def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
 
         note = f"decode[{name}/{side}] ({len(decoded)} chars)"
         if do_display:
-            note += (
-                " → response display only"
-                if side == "response"
-                else " → request display after response"
-            )
+            note += f" → {side} display only"
         if do_log:
             note += f" / {LOG.name}"
         prev = flow.comment or ""
         flow.comment = f"{note}; {prev}" if prev else note
 
         if do_log:
-            ctx.log.info(f"[decode] {name}/{side} → {LOG}")
-            with LOG.open("a", encoding="utf-8") as f:
-                f.write(block)
+            try:
+                _append_log(
+                    block,
+                    rotate_bytes=log_rotate_bytes,
+                    backups=log_backups,
+                )
+                ctx.log.info(f"[decode] {name}/{side} → {LOG}")
+            except OSError as e:
+                ctx.log.warn(f"[decode] cannot write log {LOG}: {e}")
         else:
             ctx.log.info(f"[decode] {name}/{side} matched (log disabled)")
 
@@ -995,14 +1120,5 @@ def request(flow: http.HTTPFlow) -> None:
 
 
 def response(flow: http.HTTPFlow) -> None:
-    # 1) request-side: rewrite Request pane in mitmweb for readability
-    #    (request already sent upstream — display only)
-    if flow.metadata.get(META_REQ_REPLACE) or flow.metadata.get(META_PRETTY):
-        pretty = flow.metadata.get(META_PRETTY)
-        if pretty:
-            _set_message_text(flow.request, pretty)
-            rule = flow.metadata.get(META_RULE) or "?"
-            ctx.log.info(f"[decode] mitmweb request body display replaced ({rule})")
-
-    # 2) response-side: decode for log + mitmweb contentview (client gets original)
+    # Request and response views are metadata-only; captured bytes stay intact.
     _apply_decode_rules(flow, side="response")

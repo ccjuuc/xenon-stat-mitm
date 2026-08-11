@@ -5,7 +5,7 @@
       "enabled": true,
       "on": "request",
       "match": {
-        "host_contains": ["rcv-x.xunlei.com"],
+        "host_exact": ["rcv-x.xunlei.com"],
         "method": ["POST"]
       },
       "extract": {
@@ -16,6 +16,12 @@
       "output": {
         "log": true,
         "show_decoded": true
+      },
+      "limits": {
+        "max_input_bytes": 2097152,
+        "max_output_bytes": 8388608,
+        "log_rotate_bytes": 52428800,
+        "log_backups": 3
       }
     },
     {

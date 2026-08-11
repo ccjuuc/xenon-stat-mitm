@@ -1,5 +1,5 @@
 # Runtime artifacts — do not share
-xl_stat_decoded.log
+xl_stat_decoded.log*
 __pycache__/
 *.pyc
 .venv/

@@ -154,7 +154,7 @@ python3 xl_stat_mitm.py start --browser=/path/to/app --xl-player-dev-url=http://
       "enabled": true,
       "on": "request",
       "match": {
-        "host_contains": ["rcv-x.xunlei.com"],
+        "host_exact": ["rcv-x.xunlei.com"],
         "method": ["POST"]
       },
       "extract": {
@@ -165,6 +165,12 @@ python3 xl_stat_mitm.py start --browser=/path/to/app --xl-player-dev-url=http://
       "output": {
         "log": true,
         "show_decoded": true
+      },
+      "limits": {
+        "max_input_bytes": 2097152,
+        "max_output_bytes": 8388608,
+        "log_rotate_bytes": 52428800,
+        "log_backups": 3
       }
     },
     {
@@ -234,6 +240,21 @@ request / response 可各匹配一条规则（同侧 first-match）。
 | `log` | 写入 `xl_stat_decoded.log`（默认 true） |
 | `show_decoded` | 是否在 mitmweb 中显示解码结果（默认 true）；**从不改真实请求/响应** |
 
+request / response 的解码展示都通过 `xl-decoded` content view 完成；原始 flow
+内容保持不变，可正常导出或重放。
+
+### limits（资源限制）
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| `max_input_bytes` | 2 MiB | 单条规则允许处理的最大提取值 |
+| `max_output_bytes` | 8 MiB | 每个 pipeline 步骤允许产生的最大结果；同时限制 gzip/zlib 解压 |
+| `log_rotate_bytes` | 50 MiB | 当前日志达到该阈值时轮转 |
+| `log_backups` | 3 | 保留的历史日志数量；`0` 表示轮转时直接清空旧日志 |
+
+轮转文件名为 `xl_stat_decoded.log.1`、`xl_stat_decoded.log.2` 等。限制可按规则覆盖；
+未配置时使用以上安全默认值。
+
 ### pipeline（按序处理）
 
 步骤可以是字符串，或带参数的对象。
@@ -278,7 +299,8 @@ request / response 可各匹配一条规则（同侧 first-match）。
 
 GCM：默认认为密文末尾带 16 字节 tag（可用 `tag_len` 改）；或单独设 `"tag": "hex:..."`。可用 `"aad"` 传附加认证数据。
 
-第一条匹配成功的规则生效。输出写入 `xl_stat_decoded.log`，并可替换 mitmweb 中的 Request body 展示。
+第一条匹配成功的规则生效。输出写入 `xl_stat_decoded.log`，并通过 content view
+显示解码内容，不修改捕获到的原始请求或响应。
 
 ---
 
