@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import threading
 import urllib.parse
 import zlib
 from datetime import datetime
@@ -23,6 +24,7 @@ from typing import Any
 from mitmproxy import contentviews, ctx, http
 
 _LOG_ENV = "XL_STAT_DECODE_LOG"
+_TRAFFIC_LOG_DIR_ENV = "XL_STAT_TRAFFIC_LOG_DIR"
 _HOST_MAP_FILE_ENV = "XL_STAT_HOST_MAP_FILE"
 _DECODE_RULES_FILE_ENV = "XL_STAT_DECODE_RULES_FILE"
 _HOST_MAP_NAME = "host_map.json"
@@ -32,10 +34,14 @@ LOG = Path(
     os.environ.get(_LOG_ENV)
     or (Path(__file__).resolve().parent / "xl_stat_decoded.log")
 )
+TRAFFIC_LOG_DIR = Path(
+    os.environ.get(_TRAFFIC_LOG_DIR_ENV) or (LOG.parent / "xl_stat_logs")
+)
 DEFAULT_MAX_INPUT_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 DEFAULT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
 DEFAULT_LOG_BACKUPS = 3
+DEFAULT_TRAFFIC_BODY_BYTES = 1 * 1024 * 1024
 META_PRETTY = "xl_stat_decoded"
 META_RAW = "xl_stat_data_list_raw"
 META_RULE = "xl_stat_decode_rule"
@@ -44,6 +50,106 @@ META_RESP_PRETTY = "xl_stat_resp_decoded"
 META_RESP_RAW = "xl_stat_resp_raw"
 META_RESP_RULE = "xl_stat_resp_decode_rule"
 META_RESP_REPLACE = "xl_stat_replace_response"
+META_LOG_HOST = "xl_stat_log_host"
+META_LOG_URL = "xl_stat_log_url"
+
+_LOG_LOCK = threading.Lock()
+_TEXT_CONTENT_TYPES = (
+    "json",
+    "xml",
+    "javascript",
+    "ecmascript",
+    "urlencoded",
+    "graphql",
+    "+json",
+    "+xml",
+)
+_BINARY_CONTENT_PREFIXES = (
+    "image/",
+    "audio/",
+    "video/",
+    "font/",
+    "application/octet-stream",
+    "application/wasm",
+    "application/pdf",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-protobuf",
+    "application/grpc",
+)
+_STATIC_FILE_EXTS = frozenset(
+    {
+        "7z",
+        "aac",
+        "apk",
+        "avi",
+        "avif",
+        "bin",
+        "bmp",
+        "cjs",
+        "css",
+        "dll",
+        "dmg",
+        "eot",
+        "exe",
+        "flac",
+        "gif",
+        "gz",
+        "ico",
+        "iso",
+        "jpeg",
+        "jpg",
+        "js",
+        "less",
+        "m4a",
+        "m4v",
+        "map",
+        "mjs",
+        "mkv",
+        "mov",
+        "mp3",
+        "mp4",
+        "ogg",
+        "otf",
+        "pdf",
+        "png",
+        "rar",
+        "sass",
+        "scss",
+        "svg",
+        "tar",
+        "tgz",
+        "tif",
+        "tiff",
+        "ttf",
+        "wasm",
+        "wav",
+        "webm",
+        "webp",
+        "woff",
+        "woff2",
+        "zip",
+    }
+)
+_STATIC_CONTENT_TYPES = (
+    "image/",
+    "audio/",
+    "video/",
+    "font/",
+    "text/css",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "application/wasm",
+    "application/pdf",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-font",
+    "application/font",
+    "application/vnd.ms-fontobject",
+)
 
 _CONTENT_VIEW: contentviews.View | None = None
 
@@ -984,32 +1090,237 @@ def done() -> None:
 
 
 def _rotate_log_if_needed(
-    incoming_bytes: int, *, rotate_bytes: int, backups: int
+    path: Path, incoming_bytes: int, *, rotate_bytes: int, backups: int
 ) -> None:
-    if not LOG.is_file() or LOG.stat().st_size + incoming_bytes <= rotate_bytes:
+    if not path.is_file() or path.stat().st_size + incoming_bytes <= rotate_bytes:
         return
 
     if backups == 0:
-        LOG.unlink()
+        path.unlink()
         return
 
     for index in range(backups, 1, -1):
-        src = LOG.with_name(f"{LOG.name}.{index - 1}")
+        src = path.with_name(f"{path.name}.{index - 1}")
         if src.is_file():
-            os.replace(src, LOG.with_name(f"{LOG.name}.{index}"))
-    os.replace(LOG, LOG.with_name(f"{LOG.name}.1"))
+            os.replace(src, path.with_name(f"{path.name}.{index}"))
+    os.replace(path, path.with_name(f"{path.name}.1"))
+
+
+def _append_log_to(
+    path: Path, block: str, *, rotate_bytes: int, backups: int
+) -> None:
+    encoded_size = len(block.encode("utf-8", errors="replace"))
+    with _LOG_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_log_if_needed(
+            path, encoded_size, rotate_bytes=rotate_bytes, backups=backups
+        )
+        with path.open("a", encoding="utf-8") as file:
+            file.write(block)
 
 
 def _append_log(block: str, *, rotate_bytes: int, backups: int) -> None:
-    encoded_size = len(block.encode("utf-8", errors="replace"))
-    _rotate_log_if_needed(
-        encoded_size, rotate_bytes=rotate_bytes, backups=backups
+    _append_log_to(LOG, block, rotate_bytes=rotate_bytes, backups=backups)
+
+
+def _safe_host_filename(host: str) -> str:
+    text = (host or "unknown").strip().lower()
+    text = text.replace(":", "_")
+    text = re.sub(r"[^a-z0-9._-]+", "_", text).strip(".")
+    if not text or not re.search(r"[a-z0-9]", text):
+        text = "unknown"
+    return text[:180]
+
+
+def _remember_log_identity(flow: http.HTTPFlow) -> None:
+    if not flow.metadata.get(META_LOG_HOST):
+        flow.metadata[META_LOG_HOST] = (
+            flow.request.pretty_host or flow.request.host or "unknown"
+        )
+    if not flow.metadata.get(META_LOG_URL):
+        flow.metadata[META_LOG_URL] = flow.request.pretty_url or ""
+
+
+def _host_log_path(flow: http.HTTPFlow) -> Path:
+    host = str(
+        flow.metadata.get(META_LOG_HOST)
+        or flow.request.pretty_host
+        or flow.request.host
+        or "unknown"
     )
-    with LOG.open("a", encoding="utf-8") as file:
-        file.write(block)
+    return TRAFFIC_LOG_DIR / f"{_safe_host_filename(host)}.log"
+
+
+def _flow_id_short(flow: http.HTTPFlow) -> str:
+    fid = str(getattr(flow, "id", "") or "").replace("-", "")
+    return fid[:8] or "--------"
+
+
+def _logged_url(flow: http.HTTPFlow) -> str:
+    return str(flow.metadata.get(META_LOG_URL) or flow.request.pretty_url or "")
+
+
+def _content_type(msg) -> str:
+    try:
+        return str(msg.headers.get("content-type") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _url_file_ext(url: str) -> str:
+    path = urllib.parse.urlsplit(url).path
+    name = path.rsplit("/", 1)[-1]
+    if "." not in name:
+        return ""
+    return name.rsplit(".", 1)[-1].lower()
+
+
+def _is_static_content_type(content_type: str) -> bool:
+    ct = content_type.lower().split(";", 1)[0].strip()
+    if not ct:
+        return False
+    return any(ct == prefix or ct.startswith(prefix) for prefix in _STATIC_CONTENT_TYPES)
+
+
+def _should_skip_traffic_log(flow: http.HTTPFlow, *, side: str) -> bool:
+    url = _logged_url(flow) or (flow.request.path or "")
+    if _url_file_ext(url) in _STATIC_FILE_EXTS:
+        return True
+    if side == "request":
+        return _is_static_content_type(_content_type(flow.request))
+    if side == "response" and flow.response is not None:
+        return _is_static_content_type(_content_type(flow.response))
+    return False
+
+
+def _is_probably_binary(content_type: str, raw: bytes) -> bool:
+    ct = content_type.lower().split(";", 1)[0].strip()
+    if any(ct.startswith(prefix) for prefix in _BINARY_CONTENT_PREFIXES):
+        return True
+    if ct.startswith("text/"):
+        return False
+    if any(token in ct for token in _TEXT_CONTENT_TYPES):
+        return False
+    sample = raw[:1024]
+    return b"\x00" in sample
+
+
+def _message_bytes(msg) -> bytes | None:
+    if msg is None:
+        return None
+    try:
+        data = msg.get_content(strict=False)
+        if data is not None:
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    raw = getattr(msg, "raw_content", None)
+    return raw if isinstance(raw, (bytes, bytearray)) else None
+
+
+def _format_http_headers(headers) -> str:
+    if headers is None:
+        return ""
+    fields = getattr(headers, "fields", None)
+    if fields:
+        lines: list[str] = []
+        for key, value in fields:
+            kn = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
+            vn = (
+                value.decode("utf-8", errors="replace")
+                if isinstance(value, bytes)
+                else str(value)
+            )
+            lines.append(f"{kn}: {vn}")
+        return "\n".join(lines)
+    try:
+        return "\n".join(f"{key}: {value}" for key, value in headers.items())
+    except Exception:  # noqa: BLE001
+        return str(headers)
+
+
+def _format_http_body(msg, *, max_bytes: int = DEFAULT_TRAFFIC_BODY_BYTES) -> str:
+    raw = _message_bytes(msg)
+    if raw is None:
+        return "<no body>"
+    if not raw:
+        return "<empty body>"
+    ctype = _content_type(msg)
+    if _is_probably_binary(ctype, raw):
+        return f"<binary content-type={ctype or 'unknown'!r} bytes={len(raw)}>"
+    clipped = raw[: max(0, max_bytes)]
+    text = clipped.decode("utf-8", errors="replace")
+    stripped = text.strip()
+    if stripped[:1] in "{[":
+        try:
+            text = json.dumps(json.loads(stripped), ensure_ascii=False, indent=2)
+        except Exception:  # noqa: BLE001
+            pass
+    if len(raw) > max_bytes:
+        text += f"\n<truncated, total {len(raw)} bytes>"
+    return text
+
+
+def _format_http_block(flow: http.HTTPFlow, *, side: str) -> str:
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    fid = _flow_id_short(flow)
+    url = _logged_url(flow)
+    method = (flow.request.method or "").upper()
+    if side == "request":
+        msg = flow.request
+        title = f"{method} {url}"
+        head = _format_http_headers(msg.headers)
+        http_ver = getattr(msg, "http_version", "") or ""
+        body = _format_http_body(msg)
+        extra = f"{http_ver}\n" if http_ver else ""
+        return (
+            f"======== {stamp} [request {fid}] {title} ========\n"
+            f"{extra}{head}\n\n"
+            f"{body}\n\n"
+        )
+    if side == "response":
+        msg = flow.response
+        status = getattr(msg, "status_code", "?") if msg is not None else "?"
+        reason = (getattr(msg, "reason", "") or "") if msg is not None else ""
+        title = f"{status} {reason} {method} {url}".replace("  ", " ")
+        head = _format_http_headers(msg.headers) if msg is not None else ""
+        http_ver = (getattr(msg, "http_version", "") or "") if msg is not None else ""
+        body = _format_http_body(msg) if msg is not None else "<no response>"
+        extra = f"{http_ver}\n" if http_ver else ""
+        return (
+            f"======== {stamp} [response {fid}] {title} ========\n"
+            f"{extra}{head}\n\n"
+            f"{body}\n\n"
+        )
+    err = getattr(getattr(flow, "error", None), "msg", None) or str(
+        getattr(flow, "error", "") or "error"
+    )
+    return (
+        f"======== {stamp} [error {fid}] {method} {url} ========\n"
+        f"{err}\n\n"
+    )
+
+
+def _append_host_log(flow: http.HTTPFlow, block: str) -> None:
+    _append_log_to(
+        _host_log_path(flow),
+        block,
+        rotate_bytes=DEFAULT_LOG_ROTATE_BYTES,
+        backups=DEFAULT_LOG_BACKUPS,
+    )
+
+
+def _log_http_flow(flow: http.HTTPFlow, *, side: str) -> None:
+    if (flow.request.method or "").upper() == "CONNECT":
+        return
+    _remember_log_identity(flow)
+    if _should_skip_traffic_log(flow, side=side):
+        return
+    _append_host_log(flow, _format_http_block(flow, side=side))
 
 
 def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
+    _remember_log_identity(flow)
     for rule in get_decode_rules():
         if _rule_side(rule) != side:
             continue
@@ -1104,7 +1415,10 @@ def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
                     rotate_bytes=log_rotate_bytes,
                     backups=log_backups,
                 )
-                ctx.log.info(f"[decode] {name}/{side} → {LOG}")
+                _append_host_log(flow, block)
+                ctx.log.info(
+                    f"[decode] {name}/{side} → {LOG.name} / {_host_log_path(flow).name}"
+                )
             except OSError as e:
                 ctx.log.warn(f"[decode] cannot write log {LOG}: {e}")
         else:
@@ -1114,11 +1428,28 @@ def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
         return
 
 
+def _safe_traffic_log(flow: http.HTTPFlow, *, side: str) -> None:
+    try:
+        _log_http_flow(flow, side=side)
+    except Exception as e:  # noqa: BLE001
+        try:
+            ctx.log.warn(f"[traffic-log] {side} failed: {e}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def request(flow: http.HTTPFlow) -> None:
+    _remember_log_identity(flow)
+    _safe_traffic_log(flow, side="request")
     _apply_host_map(flow)
     _apply_decode_rules(flow, side="request")
 
 
 def response(flow: http.HTTPFlow) -> None:
     # Request and response views are metadata-only; captured bytes stay intact.
+    _safe_traffic_log(flow, side="response")
     _apply_decode_rules(flow, side="response")
+
+
+def error(flow: http.HTTPFlow) -> None:
+    _safe_traffic_log(flow, side="error")

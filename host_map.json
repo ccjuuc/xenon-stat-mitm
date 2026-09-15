@@ -2,6 +2,12 @@
   "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
   "api-shoulei-ssl.xunlei.com": "test.api-shoulei-ssl.xunlei.com",
 
+  "alpha.pan.xunlei.com": "10.0.47.118",
+
+  "pan.xunlei.com": "10.10.34.91",
+  "pan.xunlei.com": "10.10.63.137",
+
+
   "interface.vip.xunlei.com": "10.10.98.7",
   "interface.reg.vip.xunlei.com": "10.10.98.7",
 

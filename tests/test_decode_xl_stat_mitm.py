@@ -126,5 +126,147 @@ class LogRotationTest(unittest.TestCase):
             )
 
 
+class TrafficHostLogTest(unittest.TestCase):
+    def test_safe_host_filename_sanitizes_host(self) -> None:
+        self.assertEqual(
+            addon._safe_host_filename("API.Example.COM"),
+            "api.example.com",
+        )
+        self.assertEqual(
+            addon._safe_host_filename("::1"),
+            "__1",
+        )
+        self.assertEqual(
+            addon._safe_host_filename("a/b\\c:d"),
+            "a_b_c_d",
+        )
+
+    def test_binary_body_is_summarized(self) -> None:
+        flow = make_flow()
+        flow.response.headers["content-type"] = "image/png"
+        flow.response.raw_content = b"\x89PNG\x00\x00binary"
+        text = addon._format_http_body(flow.response)
+        self.assertTrue(text.startswith("<binary"))
+        self.assertIn("image/png", text)
+        self.assertNotIn("\x89PNG", text)
+
+    def test_json_body_is_pretty_printed(self) -> None:
+        flow = make_flow()
+        flow.request.headers["content-type"] = "application/json"
+        flow.request.set_content(b'{"a":1}')
+        text = addon._format_http_body(flow.request)
+        self.assertIn('\n  "a": 1\n', text)
+
+    def test_request_and_response_are_split_by_original_host(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "xl_stat_logs"
+            flow_a = make_flow("api.example.com")
+            flow_b = make_flow("cdn.example.com")
+            flow_a.request.set_content(b"req-a")
+            flow_a.response.set_content(b"resp-a")
+            flow_b.request.set_content(b"req-b")
+            flow_b.response.set_content(b"resp-b")
+            with mock.patch.object(addon, "TRAFFIC_LOG_DIR", log_dir):
+                addon._log_http_flow(flow_a, side="request")
+                addon._log_http_flow(flow_a, side="response")
+                addon._log_http_flow(flow_b, side="request")
+                addon._log_http_flow(flow_b, side="response")
+
+            a_text = (log_dir / "api.example.com.log").read_text(encoding="utf-8")
+            b_text = (log_dir / "cdn.example.com.log").read_text(encoding="utf-8")
+            self.assertIn("[request", a_text)
+            self.assertIn("[response", a_text)
+            self.assertIn("https://api.example.com/collect", a_text)
+            self.assertIn("req-a", a_text)
+            self.assertIn("resp-a", a_text)
+            self.assertNotIn("cdn.example.com", a_text)
+            self.assertIn("https://cdn.example.com/collect", b_text)
+            self.assertIn("req-b", b_text)
+            self.assertNotIn("api.example.com", b_text)
+
+    def test_host_rewrite_still_logs_under_original_host(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "xl_stat_logs"
+            flow = make_flow("api-pan.xunlei.com")
+            with mock.patch.object(addon, "TRAFFIC_LOG_DIR", log_dir):
+                with mock.patch.object(
+                    addon, "get_host_map", return_value=addon._DEFAULT_HOST_MAP
+                ):
+                    with mock.patch.object(addon.ctx, "log", mock.Mock(), create=True):
+                        addon.request(flow)
+            path = log_dir / "api-pan.xunlei.com.log"
+            self.assertTrue(path.is_file())
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("api-pan.xunlei.com", text)
+            self.assertNotIn(
+                "api-alpha-drive.office.k8s.xunlei.cn.log",
+                str(list(log_dir.iterdir())),
+            )
+
+    def test_static_file_url_is_not_logged(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "xl_stat_logs"
+            flow = make_flow("cdn.example.com")
+            flow.request = http.Request.make(
+                "GET", "https://cdn.example.com/static/app.js", b""
+            )
+            flow.response = http.Response.make(
+                200, b"console.log(1)", {"content-type": "application/javascript"}
+            )
+            with mock.patch.object(addon, "TRAFFIC_LOG_DIR", log_dir):
+                addon._log_http_flow(flow, side="request")
+                addon._log_http_flow(flow, side="response")
+            self.assertFalse((log_dir / "cdn.example.com.log").exists())
+
+    def test_static_file_content_type_is_not_logged(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "xl_stat_logs"
+            flow = make_flow("img.example.com")
+            flow.request = http.Request.make(
+                "GET", "https://img.example.com/avatar", b""
+            )
+            flow.response = http.Response.make(
+                200, b"\x89PNG", {"content-type": "image/png"}
+            )
+            with mock.patch.object(addon, "TRAFFIC_LOG_DIR", log_dir):
+                addon._log_http_flow(flow, side="request")
+                addon._log_http_flow(flow, side="response")
+            text = (log_dir / "img.example.com.log").read_text(encoding="utf-8")
+            self.assertIn("[request", text)
+            self.assertNotIn("[response", text)
+
+    def test_api_json_is_still_logged(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "xl_stat_logs"
+            flow = make_flow("api.example.com")
+            flow.request.headers["content-type"] = "application/json"
+            flow.request.set_content(b'{"q":1}')
+            flow.response.headers["content-type"] = "application/json"
+            flow.response.set_content(b'{"ok":true}')
+            with mock.patch.object(addon, "TRAFFIC_LOG_DIR", log_dir):
+                addon._log_http_flow(flow, side="request")
+                addon._log_http_flow(flow, side="response")
+            text = (log_dir / "api.example.com.log").read_text(encoding="utf-8")
+            self.assertIn("[request", text)
+            self.assertIn("[response", text)
+            self.assertIn('"ok": true', text)
+
+
+class StartLifecycleTest(unittest.TestCase):
+    def test_wait_returns_when_launched_exe_already_gone(self) -> None:
+        proc = mock.Mock()
+        proc.poll.return_value = 0
+        with mock.patch.object(xl_stat_mitm, "_browser_already_running", return_value=[]):
+            with mock.patch.object(xl_stat_mitm.sys, "platform", "win32"):
+                xl_stat_mitm._wait_launched_exe_exit(
+                    Path("XunleiBrowser.exe"),
+                    proc,
+                    appear_timeout_s=0.05,
+                    gone_stable_s=0.01,
+                    poll_s=0.01,
+                    handoff_s=0,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

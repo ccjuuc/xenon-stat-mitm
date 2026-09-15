@@ -99,6 +99,25 @@ ADDON = (
 )
 REQUIREMENTS = _resource_dir() / "requirements.txt"
 LOG = HERE / "xl_stat_decoded.log"
+TRAFFIC_LOG_DIR = HERE / "xl_stat_logs"
+
+
+def _reset_decode_log() -> None:
+    """Recreate decode + per-host traffic logs so each restart starts fresh."""
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("w", encoding="utf-8"):
+        pass
+    TRAFFIC_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    for child in TRAFFIC_LOG_DIR.iterdir():
+        if child.is_file():
+            try:
+                child.unlink()
+            except OSError:
+                pass
+    os.environ["XL_STAT_DECODE_LOG"] = str(LOG)
+    os.environ["XL_STAT_TRAFFIC_LOG_DIR"] = str(TRAFFIC_LOG_DIR)
+
+
 HOST_MAP_FILENAME = "host_map.json"
 HOST_MAP_USER = HERE / HOST_MAP_FILENAME
 HOST_MAP_BUNDLED = _resource_dir() / HOST_MAP_FILENAME
@@ -111,6 +130,7 @@ DECODE_RULES_BUNDLED = _resource_dir() / DECODE_RULES_FILENAME
 ENV_HOST_MAP_FILE = "XL_STAT_HOST_MAP_FILE"
 ENV_DECODE_RULES_FILE = "XL_STAT_DECODE_RULES_FILE"
 os.environ.setdefault("XL_STAT_DECODE_LOG", str(LOG))
+os.environ.setdefault("XL_STAT_TRAFFIC_LOG_DIR", str(TRAFFIC_LOG_DIR))
 
 # Built-in defaults (also shipped as host_map.json next to exe).
 DEFAULT_HOST_MAP: dict[str, str] = {
@@ -475,6 +495,7 @@ def _apply_proxy_env(
     env = os.environ.copy()
     env.update(applied)
     env["XL_STAT_DECODE_LOG"] = str(LOG)
+    env["XL_STAT_TRAFFIC_LOG_DIR"] = str(TRAFFIC_LOG_DIR)
     return env, applied, path
 
 
@@ -656,6 +677,7 @@ def _start_mitm_background(port: int, web_port: int) -> subprocess.Popen:
     )
     env = os.environ.copy()
     env["XL_STAT_DECODE_LOG"] = str(LOG)
+    env["XL_STAT_TRAFFIC_LOG_DIR"] = str(TRAFFIC_LOG_DIR)
     # Child console must see these even if parent forgot to apply configs.
     if not env.get(ENV_DECODE_RULES_FILE):
         env[ENV_DECODE_RULES_FILE] = str(DECODE_RULES_USER.resolve())
@@ -695,7 +717,7 @@ def _run_mitmweb_fg(port: int, web_port: int) -> None:
         _die(f"addon missing: {ADDON}")
     # Child console (`_mitmweb_fg`) must also resolve configs itself.
     _resolve_and_apply_configs()
-    os.environ["XL_STAT_DECODE_LOG"] = str(LOG)
+    _reset_decode_log()
     print(f"Addon  : {ADDON}")
     print(f"Rules  : {os.environ.get(ENV_DECODE_RULES_FILE, '')}")
     from mitmproxy.tools.main import mitmweb
@@ -775,14 +797,75 @@ def _launch_browser(
     port: int,
     extra_args: list[str] | None = None,
     web_port: int = DEFAULT_WEB_PORT,
-) -> None:
+) -> subprocess.Popen:
     browser = _require_browser(browser)
     _stop_existing_browser(browser)
     env, applied, env_path = _apply_proxy_env(host, port, web_port)
     browser_argv = [str(browser), *_normalize_browser_args(extra_args)]
     _print_str_map("Browser env", applied, str(env_path))
     print(f"Starting: {subprocess.list2cmdline(browser_argv)}")
-    subprocess.Popen(browser_argv, env=env, cwd=str(browser.parent))
+    return subprocess.Popen(browser_argv, env=env, cwd=str(browser.parent))
+
+
+def _wait_launched_exe_exit(
+    browser: Path,
+    launched: subprocess.Popen | None,
+    *,
+    appear_timeout_s: float = 12.0,
+    gone_stable_s: float = 1.2,
+    poll_s: float = 0.4,
+    handoff_s: float = 0.8,
+) -> None:
+    """Block until the launched browser has exited, then return."""
+    name = browser.name
+    print(f"等待 {name} 退出（关闭浏览器后本工具会自动退出）...")
+    if sys.platform == "win32":
+        appear_deadline = time.time() + appear_timeout_s
+        seen = False
+        while time.time() < appear_deadline:
+            if _browser_already_running(browser):
+                seen = True
+                break
+            if launched is not None and launched.poll() is not None:
+                if handoff_s > 0:
+                    time.sleep(handoff_s)
+                seen = bool(_browser_already_running(browser))
+                break
+            time.sleep(min(poll_s, 0.25))
+        if not seen and not _browser_already_running(browser):
+            return
+        gone_for = 0.0
+        while True:
+            if _browser_already_running(browser):
+                gone_for = 0.0
+            else:
+                gone_for += poll_s
+                if gone_for >= gone_stable_s:
+                    return
+            time.sleep(poll_s)
+        return
+    if launched is not None:
+        launched.wait()
+
+
+def _stop_mitm_child(
+    mitm_proc: subprocess.Popen,
+    host: str,
+    port: int,
+    web_port: int,
+) -> None:
+    print("浏览器已退出，正在结束 mitmweb...")
+    _stop_existing_mitm(host, port, web_port)
+    if mitm_proc.poll() is None:
+        try:
+            mitm_proc.terminate()
+            mitm_proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            try:
+                mitm_proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+    print("已退出。")
 
 
 def cmd_start(args: argparse.Namespace) -> None:
@@ -803,6 +886,7 @@ def cmd_start(args: argparse.Namespace) -> None:
     print(f"Proxy   : {host}:{port}")
     print(f"Web UI  : http://127.0.0.1:{web_port}")
     print(f"Log     : {LOG}")
+    print(f"Traffic : {TRAFFIC_LOG_DIR / '<host>.log'}")
     _resolve_and_apply_configs(args)
     print()
 
@@ -822,7 +906,7 @@ def cmd_start(args: argparse.Namespace) -> None:
     # On this machine the default browser is often XunleiBrowser; if we
     # webbrowser.open() first, Chromium starts without proxy env and the
     # later proxied launch is swallowed by the single-instance process.
-    _launch_browser(browser, host, port, browser_args, web_port=web_port)
+    launched = _launch_browser(browser, host, port, browser_args, web_port=web_port)
 
     ui = f"http://127.0.0.1:{web_port}"
     print(f"mitmweb UI: {ui}")
@@ -832,17 +916,21 @@ def cmd_start(args: argparse.Namespace) -> None:
         pass
 
     print()
-    print("Done. Watch mitmweb UI or xl_stat_decoded.log")
-    print("Stop mitmweb from its console window when finished.")
-    if mitm_proc is not None and sys.platform != "win32":
-        pass
+    print("Done. Watch mitmweb UI, xl_stat_decoded.log, or xl_stat_logs\\<host>.log")
+    print("关闭浏览器后，本工具会自动退出。")
+    try:
+        _wait_launched_exe_exit(browser, launched)
+    except KeyboardInterrupt:
+        print("Interrupted.")
+    _stop_mitm_child(mitm_proc, host, port, web_port)
 
 
 def cmd_web(args: argparse.Namespace) -> None:
     print("=== mitmweb only ===")
     print(f"Proxy : 127.0.0.1:{args.port}")
     print(f"Web UI: http://127.0.0.1:{args.web_port}")
-    print(f"Log   : {LOG}")
+    print(f"Log     : {LOG}")
+    print(f"Traffic : {TRAFFIC_LOG_DIR / '<host>.log'}")
     _resolve_and_apply_configs(args)
     _stop_existing_mitm("127.0.0.1", args.port, args.web_port)
     if args.open_browser:
@@ -863,11 +951,11 @@ def cmd_dump(args: argparse.Namespace) -> None:
     if not ADDON.is_file():
         _die(f"addon missing: {ADDON}")
     _resolve_and_apply_configs(args)
-    os.environ["XL_STAT_DECODE_LOG"] = str(LOG)
+    _reset_decode_log()
     from mitmproxy.tools.main import mitmdump
 
     sys.argv = ["mitmdump", *_mitm_runtime_args(args.port)]
-    print(f"mitmdump on {args.port}, log → {LOG}")
+    print(f"mitmdump on {args.port}, log → {LOG} / {TRAFFIC_LOG_DIR}")
     mitmdump()
 
 
