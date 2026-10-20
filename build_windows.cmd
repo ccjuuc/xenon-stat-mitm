@@ -65,7 +65,7 @@ if errorlevel 8 (
   echo [ERROR] Could not update program. Close xl_stat_mitm and retry.
   exit /b 1
 )
-for %%F in (host_map.json env_map.json decode_rules.json response_rules.json) do (
+for %%F in (host_map.json env_map.json decode_rules.json response_rules.json browser_args.json XunleiBrowser_test_browser_args.json XunleiBrowser_online_browser_args.json) do (
   if not exist "dist\xl_stat_mitm\%%F" (
     copy /y "%%F" "dist\xl_stat_mitm\%%F" >nul
     if errorlevel 1 exit /b 1
@@ -81,6 +81,9 @@ dir "dist\xl_stat_mitm\host_map.json"
 dir "dist\xl_stat_mitm\env_map.json"
 dir "dist\xl_stat_mitm\decode_rules.json"
 dir "dist\xl_stat_mitm\response_rules.json"
+dir "dist\xl_stat_mitm\browser_args.json"
+dir "dist\xl_stat_mitm\XunleiBrowser_test_browser_args.json"
+dir "dist\xl_stat_mitm\XunleiBrowser_online_browser_args.json"
 exit /b 0
 
 :TRY_WHERE

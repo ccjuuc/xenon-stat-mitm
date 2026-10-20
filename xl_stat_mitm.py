@@ -28,7 +28,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from response_rewrite import load_rules_file
+from response_rewrite import _jsonc, load_rules_file
 from host_mapping import HostMapConfig, parse_host_map
 
 
@@ -37,44 +37,8 @@ def _frozen() -> bool:
 
 
 def _strip_jsonc(text: str) -> str:
-    """Strip // and /* */ comments and trailing commas (JSONC-lite)."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_str = False
-    escape = False
-    while i < n:
-        ch = text[i]
-        if in_str:
-            out.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] not in "\r\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i = min(i + 2, n)
-            continue
-        out.append(ch)
-        i += 1
-    stripped = "".join(out)
-    return re.sub(r",(\s*[}\]])", r"\1", stripped)
+    """Strip JSON comments/trailing commas while preserving argv string contents."""
+    return _jsonc(text)
 
 
 def _loads_jsonc(text: str) -> Any:
@@ -102,15 +66,12 @@ ADDON = (
     else (_resource_dir() / "decode_xl_stat_mitm.py")
 )
 REQUIREMENTS = _resource_dir() / "requirements.txt"
-LOG = HERE / "xl_stat_decoded.log"
 TRAFFIC_LOG_DIR = HERE / "xl_stat_logs"
+LOG = TRAFFIC_LOG_DIR / "xl_stat_decoded.log"
 
 
 def _reset_decode_log() -> None:
     """Recreate decode + per-host traffic logs so each restart starts fresh."""
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    with LOG.open("w", encoding="utf-8"):
-        pass
     TRAFFIC_LOG_DIR.mkdir(parents=True, exist_ok=True)
     for child in TRAFFIC_LOG_DIR.iterdir():
         if child.is_file():
@@ -118,6 +79,9 @@ def _reset_decode_log() -> None:
                 child.unlink()
             except OSError:
                 pass
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("w", encoding="utf-8"):
+        pass
     os.environ["XL_STAT_DECODE_LOG"] = str(LOG)
     os.environ["XL_STAT_TRAFFIC_LOG_DIR"] = str(TRAFFIC_LOG_DIR)
 
@@ -134,15 +98,21 @@ DECODE_RULES_BUNDLED = _resource_dir() / DECODE_RULES_FILENAME
 RESPONSE_RULES_FILENAME = "response_rules.json"
 RESPONSE_RULES_USER = HERE / RESPONSE_RULES_FILENAME
 RESPONSE_RULES_BUNDLED = _resource_dir() / RESPONSE_RULES_FILENAME
+BROWSER_ARGS_FILENAME = "browser_args.json"
+BROWSER_ARGS_USER = HERE / BROWSER_ARGS_FILENAME
+BROWSER_ARGS_BUNDLED = _resource_dir() / BROWSER_ARGS_FILENAME
 ENV_HOST_MAP_FILE = "XL_STAT_HOST_MAP_FILE"
 ENV_ENV_MAP_FILE = "XL_STAT_ENV_MAP_FILE"
 ENV_DECODE_RULES_FILE = "XL_STAT_DECODE_RULES_FILE"
 ENV_RESPONSE_RULES_FILE = "XL_STAT_RESPONSE_RULES_FILE"
+ENV_BROWSER_ARGS_FILE = "XL_STAT_BROWSER_ARGS_FILE"
 ENV_WEB_TOKEN = "XL_STAT_WEB_TOKEN"
 CONFIG_FILENAMES = (
     HOST_MAP_FILENAME, ENV_MAP_FILENAME, DECODE_RULES_FILENAME, RESPONSE_RULES_FILENAME,
+    BROWSER_ARGS_FILENAME,
 )
 DEFAULT_RESPONSE_RULES: dict = {"rules": []}
+DEFAULT_BROWSER_ARGS: dict = {"args": []}
 os.environ.setdefault("XL_STAT_DECODE_LOG", str(LOG))
 os.environ.setdefault("XL_STAT_TRAFFIC_LOG_DIR", str(TRAFFIC_LOG_DIR))
 
@@ -315,6 +285,15 @@ def ensure_user_response_rules_file() -> Path:
     )
 
 
+def ensure_user_browser_args_file() -> Path:
+    return _ensure_json_beside_exe(
+        BROWSER_ARGS_USER,
+        BROWSER_ARGS_BUNDLED,
+        DEFAULT_BROWSER_ARGS,
+        "browser args config",
+    )
+
+
 def _profile_files() -> dict[str, Path]:
     """Match EXE config names case-insensitively, including in source mode."""
     return {path.name.casefold(): path for path in HERE.iterdir() if path.is_file()}
@@ -357,6 +336,7 @@ def _select_config_file(
         ENV_MAP_FILENAME: ensure_user_env_map_file,
         DECODE_RULES_FILENAME: ensure_user_decode_rules_file,
         RESPONSE_RULES_FILENAME: ensure_user_response_rules_file,
+        BROWSER_ARGS_FILENAME: ensure_user_browser_args_file,
     }
     return ensure_default[filename]()
 
@@ -476,6 +456,29 @@ def load_response_rules_beside_exe(path: Path | None = None) -> tuple[list, Path
     return [rule for rule in rules if rule.get("enabled", True)], path
 
 
+def load_browser_args_beside_exe(path: Path | None = None) -> tuple[list[str], Path]:
+    """Load one complete target-program argv config; an empty object disables it."""
+    path = path if path is not None else ensure_user_browser_args_file()
+    try:
+        obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(obj, dict):
+            raise ValueError("expected an object containing args")
+        unknown = set(obj) - {"args"}
+        if unknown:
+            raise ValueError(f"unknown fields: {', '.join(sorted(unknown))}")
+        args = obj.get("args", [])
+        if not isinstance(args, list):
+            raise ValueError("args must be an array of strings")
+        for index, arg in enumerate(args):
+            if not isinstance(arg, str):
+                raise ValueError(f"args[{index}] must be a string")
+            if "\x00" in arg:
+                raise ValueError(f"args[{index}] must not contain NUL")
+    except (OSError, ValueError) as e:
+        _die(f"invalid browser args config ({path}): {e}")
+    return list(args), path
+
+
 def _resolve_and_apply_configs(
     args: argparse.Namespace | None = None, *, config_paths: dict[str, Path] | None = None,
 ) -> dict[str, Path]:
@@ -493,11 +496,14 @@ def _resolve_and_apply_configs(
     _, env_path = load_env_map_beside_exe(config_paths[ENV_MAP_FILENAME])
     rules, rules_path = load_decode_rules_beside_exe(config_paths[DECODE_RULES_FILENAME])
     response_rules, response_path = load_response_rules_beside_exe(config_paths[RESPONSE_RULES_FILENAME])
+    _, browser_args_path = load_browser_args_beside_exe(config_paths[BROWSER_ARGS_FILENAME])
     apply_host_map_env(host_path)
     os.environ[ENV_ENV_MAP_FILE] = str(env_path.resolve())
     apply_decode_rules_env(rules_path)
     os.environ[ENV_RESPONSE_RULES_FILE] = str(response_path.resolve())
+    os.environ[ENV_BROWSER_ARGS_FILE] = str(browser_args_path.resolve())
     print(f"Browser env config: {env_path}")
+    print(f"Browser args config: {browser_args_path}")
     print(f"Host map ({host_path}):")
     if not host_map:
         print("  (empty — no rewrite)")
@@ -607,7 +613,7 @@ def _add_config_index_arg(parser: argparse.ArgumentParser) -> None:
         metavar="INDEX",
         help=(
             "select <EXE>_<INDEX>_<config>.json; INDEX can be 1, 2, test, online, etc. "
-            "Applies to host_map, env_map, decode_rules and response_rules "
+            "Applies to host_map, env_map, decode_rules, response_rules and browser_args "
             "(default: highest numeric index across these configs; "
             "fallback: <EXE>_<config>.json, <config>.json)"
         ),
@@ -898,6 +904,7 @@ def _run_mitmweb_fg(port: int, web_port: int, *, open_browser: bool = False) -> 
             (ENV_MAP_FILENAME, ENV_ENV_MAP_FILE),
             (DECODE_RULES_FILENAME, ENV_DECODE_RULES_FILE),
             (RESPONSE_RULES_FILENAME, ENV_RESPONSE_RULES_FILE),
+            (BROWSER_ARGS_FILENAME, ENV_BROWSER_ARGS_FILE),
         )
     }
     defaults = {} if all(inherited.values()) else select_config_files()
@@ -958,6 +965,46 @@ def _normalize_browser_args(extra_args: list[str] | None) -> list[str]:
     return list(extra_args)
 
 
+def merge_browser_args(config_args: list[str], cli_args: list[str]) -> list[str]:
+    """Let explicit CLI switches replace defaults without changing CLI order.
+
+    An option followed by a non-option token is treated as ``--key value``.
+    Use ``--key=value`` and a ``--`` separator for unambiguous positional args.
+    The separator here belongs to the target program, not the tool's CLI.
+    """
+    def split_separator(args: list[str]) -> tuple[list[str], list[str], bool]:
+        if "--" not in args:
+            return list(args), [], False
+        index = args.index("--")
+        return list(args[:index]), list(args[index + 1:]), True
+
+    def option_key(arg: str) -> str | None:
+        return arg.split("=", 1)[0] if arg.startswith("-") and arg != "-" else None
+
+    config_before, config_after, config_separator = split_separator(config_args)
+    cli_before, cli_after, cli_separator = split_separator(cli_args)
+    overrides = {key for arg in cli_before if (key := option_key(arg)) is not None}
+    defaults: list[str] = []
+    index = 0
+    while index < len(config_before):
+        arg = config_before[index]
+        key = option_key(arg)
+        end = index + 1
+        if (
+            key is not None
+            and "=" not in arg
+            and end < len(config_before)
+            and option_key(config_before[end]) is None
+        ):
+            end += 1
+        if key not in overrides:
+            defaults.extend(config_before[index:end])
+        index = end
+    if config_separator:
+        return defaults + cli_before + ["--"] + config_after + cli_after
+    return defaults + cli_before + (["--"] + cli_after if cli_separator else [])
+
+
 def _browser_already_running(browser: Path) -> list[int]:
     """Return PIDs of existing processes that look like this browser (Windows)."""
     return _pids_by_image(browser.name)
@@ -1004,7 +1051,9 @@ def _launch_browser(
         host, port, web_port, env_map_path=env_map_path,
     )
     _stop_existing_browser(browser)
-    browser_argv = [str(browser), *_normalize_browser_args(extra_args)]
+    # Callers have already consumed the tool separator and merged configured
+    # arguments. Any remaining `--` belongs to the target program itself.
+    browser_argv = [str(browser), *(extra_args or [])]
     _print_str_map("Browser env", applied, str(env_path))
     print(f"Starting: {subprocess.list2cmdline(browser_argv)}")
     return subprocess.Popen(browser_argv, env=env, cwd=str(browser.parent))
@@ -1077,15 +1126,11 @@ def cmd_start(args: argparse.Namespace) -> None:
     port = args.port
     web_port = args.web_port
     browser = resolve_browser(getattr(args, "browser", None))
-    browser_args = getattr(args, "browser_args", None)
     # Fail fast before starting mitmweb.
     browser = _require_browser(browser)
 
     print("=== XL Stat capture ===")
     print(f"Browser : {browser}")
-    forwarded = _normalize_browser_args(browser_args)
-    if forwarded:
-        print(f"Args    : {forwarded}")
     print(f"Proxy   : {host}:{port}")
     print(f"Web UI  : http://127.0.0.1:{web_port}")
     print(f"Log     : {LOG}")
@@ -1093,6 +1138,10 @@ def cmd_start(args: argparse.Namespace) -> None:
     config_paths = _resolve_and_apply_configs(
         config_paths=select_config_files(browser, getattr(args, "exe_index", None)),
     )
+    config_args, _ = load_browser_args_beside_exe(config_paths[BROWSER_ARGS_FILENAME])
+    browser_args = merge_browser_args(config_args, getattr(args, "browser_args", None) or [])
+    if browser_args:
+        print(f"Args    : {browser_args}")
     print()
 
     _stop_existing_mitm(host, port, web_port)
@@ -1125,7 +1174,7 @@ def cmd_start(args: argparse.Namespace) -> None:
         pass
 
     print()
-    print("Done. Watch mitmweb UI, xl_stat_decoded.log, or xl_stat_logs\\<host>.log")
+    print("Done. Watch mitmweb UI, xl_stat_logs\\xl_stat_decoded.log, or xl_stat_logs\\<host>.log")
     print("关闭浏览器后，本工具会自动退出。")
     try:
         _wait_launched_exe_exit(browser, launched)
@@ -1167,14 +1216,23 @@ def cmd_dump(args: argparse.Namespace) -> None:
 def cmd_browser_only(args: argparse.Namespace) -> None:
     browser = resolve_browser(getattr(args, "browser", None))
     browser = _require_browser(browser)
-    env_map_path = select_config_file(
-        ENV_MAP_FILENAME, browser, getattr(args, "exe_index", None),
-    )
+    # Resolve the index once across all types, but browser-only mode must not
+    # require valid proxy/addon configs or materialize their defaults.
+    files = _profile_files()
+    exe_index = _resolve_config_index(files, browser, getattr(args, "exe_index", None))
+    env_map_path = _select_config_file(ENV_MAP_FILENAME, files, browser, exe_index)
+    browser_args_path = _select_config_file(BROWSER_ARGS_FILENAME, files, browser, exe_index)
+    load_env_map_beside_exe(env_map_path)
+    config_args, _ = load_browser_args_beside_exe(browser_args_path)
+    browser_args = merge_browser_args(config_args, getattr(args, "browser_args", None) or [])
+    os.environ[ENV_ENV_MAP_FILE] = str(env_map_path.resolve())
+    os.environ[ENV_BROWSER_ARGS_FILE] = str(browser_args_path.resolve())
+    print(f"Browser args config: {browser_args_path}")
     _launch_browser(
         browser,
         args.host,
         args.port,
-        getattr(args, "browser_args", None),
+        browser_args,
         web_port=DEFAULT_WEB_PORT,
         env_map_path=env_map_path,
     )
@@ -1253,7 +1311,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Configs auto-loaded next to exe:\n"
             "  <EXE>_<INDEX>_<config>.json -> <EXE>_<config>.json -> <config>.json\n"
             "  INDEX: positive integer or name, e.g. 1, test, online\n"
-            "  config: host_map / env_map / decode_rules\n"
+            "  config: host_map / env_map / decode_rules / response_rules / browser_args\n"
             "Other --key=value args are forwarded to the browser.\n"
         ),
     )
@@ -1267,8 +1325,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_install)
 
     def _add_browser_passthrough(parser: argparse.ArgumentParser) -> None:
-        # Kept for help text / compatibility; real forwarding uses parse_known_args
-        # so flags like --xl-player-dev-url=... work without a leading `--`.
+        # Kept for help text / compatibility; _parse_browser_command preserves
+        # target argv separately, including flags without a leading `--` boundary.
         parser.add_argument(
             "browser_args",
             nargs="*",
@@ -1328,6 +1386,41 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _parse_browser_command(
+    parser: argparse.ArgumentParser, argv: list[str],
+) -> argparse.Namespace:
+    """Extract exact tool options, leaving target argv in its original order."""
+    value_options = {
+        "--host", "--port", "--browser", "--exe", "--path", "--exe-index",
+    }
+    if argv[0] == "start":
+        value_options.add("--web-port")
+    tool_args = [argv[0]]
+    browser_args: list[str] = []
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            # This is the tool's boundary. A second `--` is forwarded intact
+            # when the target program itself needs an option terminator.
+            browser_args.extend(argv[index + 1:])
+            break
+        name = arg.split("=", 1)[0]
+        if name in value_options:
+            tool_args.append(arg)
+            if "=" not in arg and index + 1 < len(argv):
+                index += 1
+                tool_args.append(argv[index])
+        elif arg in ("-h", "--help"):
+            tool_args.append(arg)
+        else:
+            browser_args.append(arg)
+        index += 1
+    args = parser.parse_args(tool_args)
+    args.browser_args = browser_args
+    return args
+
+
 def main(argv: list[str] | None = None) -> None:
     # Double-click / bare exe → start
     # Also: xl_stat_mitm.exe --browser X → start --browser X
@@ -1349,12 +1442,9 @@ def main(argv: list[str] | None = None) -> None:
         argv = ["start", *argv]
 
     parser = build_parser()
-    # start/browser: unknown options (e.g. --xl-player-dev-url=...) → browser.
+    # start/browser: preserve unknown options and their separate values exactly.
     if argv and argv[0] in ("start", "browser"):
-        args, unknown = parser.parse_known_args(argv)
-        forwarded = _normalize_browser_args(getattr(args, "browser_args", None))
-        forwarded.extend(unknown)
-        args.browser_args = forwarded
+        args = _parse_browser_command(parser, argv)
     else:
         args = parser.parse_args(argv)
 

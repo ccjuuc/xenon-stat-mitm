@@ -35,13 +35,14 @@ _HOST_MAP_NAME = "host_map.json"
 _DECODE_RULES_NAME = "decode_rules.json"
 _RESPONSE_RULES_NAME = "response_rules.json"
 
-LOG = Path(
-    os.environ.get(_LOG_ENV)
-    or (Path(__file__).resolve().parent / "xl_stat_decoded.log")
+_DEFAULT_LOG_DIR = (
+    Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+    / "xl_stat_logs"
 )
 TRAFFIC_LOG_DIR = Path(
-    os.environ.get(_TRAFFIC_LOG_DIR_ENV) or (LOG.parent / "xl_stat_logs")
+    os.environ.get(_TRAFFIC_LOG_DIR_ENV) or _DEFAULT_LOG_DIR
 )
+LOG = Path(os.environ.get(_LOG_ENV) or (TRAFFIC_LOG_DIR / "xl_stat_decoded.log"))
 DEFAULT_MAX_INPUT_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 DEFAULT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
@@ -204,6 +205,11 @@ def _exe_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _config_dir_near_log() -> Path:
+    """Keep config fallback beside the app, outside the default log directory."""
+    return LOG.parent.parent if LOG.parent.name.casefold() == "xl_stat_logs" else LOG.parent
+
+
 def get_response_rewriter() -> ResponseRewriter | None:
     """Keep the selected file pinned, including across reload errors/deletion."""
     global _RESPONSE_REWRITER
@@ -301,7 +307,7 @@ def get_host_map() -> HostMapConfig:
         ctx.log.info(f"[host-map] loaded {path} ({len(_HOST_MAP)} entries)")
         return _HOST_MAP
     candidates.append(_exe_dir() / _HOST_MAP_NAME)
-    candidates.append(LOG.parent / _HOST_MAP_NAME)
+    candidates.append(_config_dir_near_log() / _HOST_MAP_NAME)
 
     seen: set[str] = set()
     for path in candidates:
@@ -355,7 +361,7 @@ def _decode_rules_candidates() -> list[Path]:
     if env_file:
         return [Path(env_file)]
     candidates.append(_exe_dir() / _DECODE_RULES_NAME)
-    candidates.append(LOG.parent / _DECODE_RULES_NAME)
+    candidates.append(_config_dir_near_log() / _DECODE_RULES_NAME)
     return candidates
 
 
@@ -1206,7 +1212,10 @@ def _host_log_path(flow: http.HTTPFlow) -> Path:
         or flow.request.host
         or "unknown"
     )
-    return TRAFFIC_LOG_DIR / f"{_safe_host_filename(host)}.log"
+    path = TRAFFIC_LOG_DIR / f"{_safe_host_filename(host)}.log"
+    if path.absolute() == LOG.absolute():
+        path = path.with_name(f"host_{path.name}")
+    return path
 
 
 def _flow_id_short(flow: http.HTTPFlow) -> str:

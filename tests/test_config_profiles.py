@@ -28,6 +28,7 @@ class ConfigProfilesTest(unittest.TestCase):
             },
             "env_map.json": {"PROFILE_SHARED": "shared"},
             "decode_rules.json": {"rules": [{"name": "shared-rule"}]},
+            "browser_args.json": {"args": []},
             "response_rules.json": {"rules": [{
                 "name": "shared-response",
                 "match": {"path_exact": "/shared-response"},
@@ -46,6 +47,7 @@ class ConfigProfilesTest(unittest.TestCase):
             ("ENV_MAP", "env_map.json"),
             ("DECODE_RULES", "decode_rules.json"),
             ("RESPONSE_RULES", "response_rules.json"),
+            ("BROWSER_ARGS", "browser_args.json"),
         ):
             self.stack.enter_context(
                 mock.patch.object(tool, prefix + "_USER", self.shared[name]),
@@ -57,6 +59,7 @@ class ConfigProfilesTest(unittest.TestCase):
         for key in (
             "XL_STAT_HOST_MAP_FILE", "XL_STAT_ENV_MAP_FILE",
             "XL_STAT_DECODE_RULES_FILE", "XL_STAT_RESPONSE_RULES_FILE",
+            "XL_STAT_BROWSER_ARGS_FILE",
             "PROFILE_SHARED", "PROFILE_SELECTED",
         ):
             os.environ.pop(key, None)
@@ -83,6 +86,7 @@ class ConfigProfilesTest(unittest.TestCase):
             "decode_rules.json": self.profile(index, "decode_rules.json", {
                 "rules": [{"name": f"rule-{index}"}],
             }),
+            "browser_args.json": self.profile(index, "browser_args.json", {"args": []}),
             "response_rules.json": self.profile(index, "response_rules.json", {
                 "rules": [{
                     "name": f"rule-{index}",
@@ -92,12 +96,12 @@ class ConfigProfilesTest(unittest.TestCase):
             }),
         }
 
-    def test_explicit_index_selects_all_four_configs(self) -> None:
+    def test_explicit_index_selects_all_five_configs(self) -> None:
         expected = self.all_profiles(2)
         self.all_profiles(10)
         self.assertEqual(tool.select_config_files(self.browser, 2), expected)
 
-    def test_named_index_selects_all_four_configs(self) -> None:
+    def test_named_index_selects_all_five_configs(self) -> None:
         profiles = {name: self.all_profiles(name) for name in ("test", "online")}
         self.all_profiles(10)
         for name, expected in profiles.items():
@@ -226,6 +230,8 @@ class ConfigProfilesTest(unittest.TestCase):
             ("decode_rules.json", {"rules": []}, tool.load_decode_rules_beside_exe, []),
             ("decode_rules.json", [], tool.load_decode_rules_beside_exe, []),
             ("response_rules.json", {"rules": []}, tool.load_response_rules_beside_exe, []),
+            ("browser_args.json", {}, tool.load_browser_args_beside_exe, []),
+            ("browser_args.json", {"args": []}, tool.load_browser_args_beside_exe, []),
         ):
             with self.subTest(name=name, value=value):
                 path = self.profile(2, name, value)
@@ -283,6 +289,7 @@ class ConfigProfilesTest(unittest.TestCase):
         self.assertEqual(tool.load_env_map_beside_exe(selected["env_map.json"])[0], tool.DEFAULT_ENV_MAP)
         self.assertTrue(tool.load_decode_rules_beside_exe(selected["decode_rules.json"])[0])
         self.assertEqual(tool.load_response_rules_beside_exe(selected["response_rules.json"])[0], [])
+        self.assertEqual(tool.load_browser_args_beside_exe(selected["browser_args.json"])[0], [])
 
     def test_proxy_child_preserves_all_parent_paths_and_addon_uses_them(self) -> None:
         profiles = self.all_profiles("test")
@@ -297,6 +304,7 @@ class ConfigProfilesTest(unittest.TestCase):
             ("env_map.json", tool.ENV_ENV_MAP_FILE),
             ("decode_rules.json", tool.ENV_DECODE_RULES_FILE),
             ("response_rules.json", tool.ENV_RESPONSE_RULES_FILE),
+            ("browser_args.json", tool.ENV_BROWSER_ARGS_FILE),
         ):
             self.assertEqual(child_env[key], str(profiles[name].resolve()))
         self.all_profiles(99)
@@ -309,6 +317,7 @@ class ConfigProfilesTest(unittest.TestCase):
             mitmweb.assert_called_once_with()
             self.assertEqual(os.environ[tool.ENV_ENV_MAP_FILE], str(profiles["env_map.json"].resolve()))
             self.assertEqual(os.environ[tool.ENV_RESPONSE_RULES_FILE], str(profiles["response_rules.json"].resolve()))
+            self.assertEqual(os.environ[tool.ENV_BROWSER_ARGS_FILE], str(profiles["browser_args.json"].resolve()))
             with mock.patch.object(addon, "_HOST_MAP", None), mock.patch.object(
                 addon, "_DECODE_RULES", None,
             ), mock.patch.object(addon.ctx, "log", create=True):
@@ -419,7 +428,7 @@ class ConfigProfilesTest(unittest.TestCase):
         self.assertNotIn("PROFILE_SHARED", env)
         self.assertEqual(spawn.call_args.args[0], [str(self.browser)])
 
-    def test_web_and_dump_resolve_all_four_config_types(self) -> None:
+    def test_web_and_dump_resolve_all_five_config_types(self) -> None:
         profiles = self.all_profiles("test")
         for command in ("web", "dump"):
             with self.subTest(command=command):

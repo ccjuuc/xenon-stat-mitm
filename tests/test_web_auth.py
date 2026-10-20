@@ -32,6 +32,7 @@ class WebAuthenticationTest(unittest.TestCase):
             ("ENV_MAP", "env_map.json", {"TEST_PROXY_PORT": "{port}"}),
             ("DECODE_RULES", "decode_rules.json", {"rules": []}),
             ("RESPONSE_RULES", "response_rules.json", {"rules": []}),
+            ("BROWSER_ARGS", "browser_args.json", {}),
         ):
             path = self.root / name
             path.write_text(json.dumps(value), encoding="utf-8")
@@ -50,6 +51,7 @@ class WebAuthenticationTest(unittest.TestCase):
         for key in (
             tool.ENV_HOST_MAP_FILE, tool.ENV_ENV_MAP_FILE,
             tool.ENV_DECODE_RULES_FILE, tool.ENV_RESPONSE_RULES_FILE, tool.ENV_WEB_TOKEN,
+            tool.ENV_BROWSER_ARGS_FILE,
         ):
             os.environ.pop(key, None)
         self.stack.enter_context(mock.patch.object(tool.sys, "argv", []))

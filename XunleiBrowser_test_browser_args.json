@@ -1,0 +1,9 @@
+{
+  // --exe-index=test 时使用；仅传给 XunleiBrowser.exe。
+  "args": [
+    "--enable-logging",
+    "--remote-debugging-port=9223",
+    "--enable-videovrx",
+    "--xl-bookmark-test-env"
+  ]
+}

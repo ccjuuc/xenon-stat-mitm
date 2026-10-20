@@ -24,6 +24,7 @@ class HostMapProfilesTest(unittest.TestCase):
         self.write("env_map.json", {})
         self.write("decode_rules.json", {"rules": []})
         self.write("response_rules.json", {"rules": []})
+        self.write("browser_args.json", {})
         patches = [
             mock.patch.object(tool, "HERE", self.root),
             mock.patch.object(tool, "HOST_MAP_USER", self.shared),
@@ -34,6 +35,8 @@ class HostMapProfilesTest(unittest.TestCase):
             mock.patch.object(tool, "DECODE_RULES_BUNDLED", self.root / "bundled_rules.json"),
             mock.patch.object(tool, "RESPONSE_RULES_USER", self.root / "response_rules.json"),
             mock.patch.object(tool, "RESPONSE_RULES_BUNDLED", self.root / "bundled_response_rules.json"),
+            mock.patch.object(tool, "BROWSER_ARGS_USER", self.root / "browser_args.json"),
+            mock.patch.object(tool, "BROWSER_ARGS_BUNDLED", self.root / "bundled_browser_args.json"),
             mock.patch.dict(os.environ),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
@@ -44,6 +47,7 @@ class HostMapProfilesTest(unittest.TestCase):
         for key in (
             tool.ENV_HOST_MAP_FILE, tool.ENV_ENV_MAP_FILE,
             tool.ENV_DECODE_RULES_FILE, tool.ENV_RESPONSE_RULES_FILE,
+            tool.ENV_BROWSER_ARGS_FILE,
         ):
             os.environ.pop(key, None)
 
