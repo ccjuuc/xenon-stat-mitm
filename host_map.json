@@ -1,56 +1,49 @@
 {
-  "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
-  "api-shoulei-ssl.xunlei.com": "test.api-shoulei-ssl.xunlei.com",
-
-  "alpha.pan.xunlei.com": "10.0.47.118",
-
-  "pan.xunlei.com": "10.10.34.91",
-  "pan.xunlei.com": "10.10.63.137",
-
-
-  "interface.vip.xunlei.com": "10.10.98.7",
-  "interface.reg.vip.xunlei.com": "10.10.98.7",
-
-  "login3.reg2t.sandai.net": "10.10.41.32",
-  "loginxl8.client.reg2t.sandai.net": "10.10.41.32",
-
-  "reg2t.sandai.net": "10.10.3.171",
-  "reg2u.sandai.net": "10.10.3.171",
-
-  "reg2t.vip.sandai.net": "10.10.3.177",
-  "df.reg2t.sandai.net": "10.10.3.177",
-
-  "loginvip.client.reg2t.sandai.net": "10.10.41.30",
-  "portal.i.xunlei.com": "11.11.11.11",
-  "img-ucenter-ssl.xunlei.com": "39.108.58.239",
-  "zhuce.xunlei.com": "10.10.63.112",
-  "jump.xunlei.com": "39.108.58.239",
-
-  "verify.xunlei.com": "10.10.141.110",
-  "verify1.xunlei.com": "10.10.141.110",
-  "verify2.xunlei.com": "10.10.141.110",
-  "verify3.xunlei.com": "10.10.141.110",
-
-  "boxsvr.niu.xunlei.com": "10.10.1.159",
-  "login-i-ssl.xunlei.com": "39.108.58.239",
-  "login.i.xunlei.com": "10.10.29.33",
-  "img.ucenter.xunlei.com": "172.30.29.252",
-  "xfile.ucenter.xunlei.com": "172.30.29.252",
-  "avatar.reg": "172.30.29.252",
-
-  "login.xunlei.com": "39.108.58.239",
-  "login2.xunlei.com": "39.108.58.239",
-  "login3.xunlei.com": "39.108.58.239",
-  "mobile-login.xunlei.com": "39.108.58.239",
-  "mobile-login2.xunlei.com": "39.108.58.239",
-  "mobile-login3.xunlei.com": "39.108.58.239",
-  "mobile-login-portal.xunlei.com": "39.108.58.239",
-  "channel-account-ssl.xunlei.com": "39.108.58.239",
-  "channel2-account-ssl.xunlei.com": "39.108.58.239",
-
-  "xluser-ssl.xunlei.com": "39.108.58.239",
-  "i.xunlei.com": "39.108.58.239",
-  "risk-account-ssl.xunlei.com": "39.108.58.239",
-  "analysis-acc-ssl.xunlei.com": "39.108.58.239",
-  "dev-asset-rpc-engine-admin.xunlei.cn": "39.108.58.239"
+  // 域名到 IP：只指定实际连接地址，保留逻辑域名的 Host / SNI。
+  "hosts": {
+    "alpha.pan.xunlei.com": "10.0.47.118",
+    "pan.xunlei.com": "10.10.63.137",
+    "interface.vip.xunlei.com": "10.10.98.7",
+    "interface.reg.vip.xunlei.com": "10.10.98.7",
+    "login3.reg2t.sandai.net": "10.10.41.32",
+    "loginxl8.client.reg2t.sandai.net": "10.10.41.32",
+    "reg2t.sandai.net": "10.10.3.171",
+    "reg2u.sandai.net": "10.10.3.171",
+    "reg2t.vip.sandai.net": "10.10.3.177",
+    "df.reg2t.sandai.net": "10.10.3.177",
+    "loginvip.client.reg2t.sandai.net": "10.10.41.30",
+    "portal.i.xunlei.com": "11.11.11.11",
+    "img-ucenter-ssl.xunlei.com": "39.108.58.239",
+    "zhuce.xunlei.com": "10.10.63.112",
+    "jump.xunlei.com": "39.108.58.239",
+    "verify.xunlei.com": "10.10.141.110",
+    "verify1.xunlei.com": "10.10.141.110",
+    "verify2.xunlei.com": "10.10.141.110",
+    "verify3.xunlei.com": "10.10.141.110",
+    "boxsvr.niu.xunlei.com": "10.10.1.159",
+    "login-i-ssl.xunlei.com": "39.108.58.239",
+    "login.i.xunlei.com": "10.10.29.33",
+    "img.ucenter.xunlei.com": "172.30.29.252",
+    "xfile.ucenter.xunlei.com": "172.30.29.252",
+    "avatar.reg": "172.30.29.252",
+    "login.xunlei.com": "39.108.58.239",
+    "login2.xunlei.com": "39.108.58.239",
+    "login3.xunlei.com": "39.108.58.239",
+    "mobile-login.xunlei.com": "39.108.58.239",
+    "mobile-login2.xunlei.com": "39.108.58.239",
+    "mobile-login3.xunlei.com": "39.108.58.239",
+    "mobile-login-portal.xunlei.com": "39.108.58.239",
+    "channel-account-ssl.xunlei.com": "39.108.58.239",
+    "channel2-account-ssl.xunlei.com": "39.108.58.239",
+    "xluser-ssl.xunlei.com": "39.108.58.239",
+    "i.xunlei.com": "39.108.58.239",
+    "risk-account-ssl.xunlei.com": "39.108.58.239",
+    "analysis-acc-ssl.xunlei.com": "39.108.58.239",
+    "dev-asset-rpc-engine-admin.xunlei.cn": "39.108.58.239"
+  },
+  // 先替换一次域名，再查 hosts 中该目标域名的 IP；不递归替换。
+  "host_rewrite": {
+    "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
+    "api-shoulei-ssl.xunlei.com": "test.api-shoulei-ssl.xunlei.com"
+  }
 }

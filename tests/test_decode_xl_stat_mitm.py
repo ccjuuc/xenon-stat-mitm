@@ -12,6 +12,7 @@ from mitmproxy import connection, contentviews, http
 
 import decode_xl_stat_mitm as addon
 import xl_stat_mitm
+from host_mapping import parse_host_map
 
 
 def make_flow(host: str = "rcv-x.xunlei.com") -> http.HTTPFlow:
@@ -65,31 +66,92 @@ class DecodeLimitsTest(unittest.TestCase):
 
 
 class DisplayOnlyViewTest(unittest.TestCase):
-    def test_request_view_keeps_original_body(self) -> None:
+    def setUp(self) -> None:
+        self.view = addon._XlDecodedView()
+        self.registry = contentviews.ContentviewRegistry()
+        for view in contentviews.registry.values():
+            self.registry.register(view)
+        self.registry.register(self.view)
+        options_patch = mock.patch.object(
+            addon.ctx, "options", mock.Mock(protobuf_definitions=None), create=True
+        )
+        options_patch.start()
+        self.addCleanup(options_patch.stop)
+
+    def test_auto_view_keeps_request_and_response_bytes(self) -> None:
         flow = make_flow()
-        original = flow.request.raw_content
-        flow.metadata[addon.META_PRETTY] = '{"decoded": true}'
-        flow.metadata[addon.META_RULE] = "test-rule"
+        original_request = flow.request.get_state()
+        original_response = flow.response.get_state()
+        flow.metadata[addon.META_PRETTY] = '{"request": true}'
+        flow.metadata[addon.META_REQ_REPLACE] = True
+        flow.metadata[addon.META_RESP_PRETTY] = '{"response": true}'
+        flow.metadata[addon.META_RESP_REPLACE] = True
+
+        for side in ("request", "response"):
+            with self.subTest(side=side):
+                message = getattr(flow, side)
+                rendered = contentviews.prettify_message(
+                    message, flow, registry=self.registry
+                )
+                self.assertEqual(rendered.view_name, "xl-decoded")
+                self.assertEqual(rendered.text, '{"' + side + '": true}')
+                self.assertNotEqual(rendered.syntax_highlight, "error")
+                self.assertEqual(
+                    self.view.render_priority(
+                        message.content,
+                        contentviews.Metadata(flow=flow, http_message=message),
+                    ),
+                    100,
+                )
+        self.assertEqual(flow.request.get_state(), original_request)
+        self.assertEqual(flow.response.get_state(), original_response)
+
+    def test_auto_view_ignores_messages_without_decoded_metadata(self) -> None:
+        flow = make_flow()
+        flow.metadata[addon.META_PRETTY] = '{"request": true}'
         flow.metadata[addon.META_REQ_REPLACE] = True
 
-        view = addon._XlDecodedView()
-        contentviews.add(view)
-        try:
-            description, _lines, error = contentviews.get_message_content_view(
-                "auto", flow.request, flow
-            )
-        finally:
-            contentviews.remove(view)
-
-        self.assertEqual(description, "xl-decoded[test-rule/request]")
-        self.assertIsNone(error)
-        self.assertEqual(
-            view.render_priority(
-                original, flow=flow, http_message=flow.request
-            ),
-            100,
+        rendered = contentviews.prettify_message(
+            flow.response, flow, registry=self.registry
         )
-        self.assertEqual(flow.request.raw_content, original)
+        self.assertNotEqual(rendered.view_name, "xl-decoded")
+        self.assertEqual(rendered.text, "response")
+        self.assertEqual(
+            self.view.render_priority(b"opaque", contentviews.Metadata()), -1
+        )
+
+    def test_view_does_not_claim_to_reencode_decoded_content(self) -> None:
+        flow = make_flow()
+        original = flow.response.get_state()
+        self.assertNotIsInstance(self.view, contentviews.InteractiveContentview)
+        with mock.patch.object(contentviews, "registry", self.registry):
+            with self.assertRaisesRegex(ValueError, "not interactive"):
+                contentviews.reencode_message(
+                    '{"changed": true}', flow.response, flow, "xl-decoded"
+                )
+        self.assertEqual(flow.response.get_state(), original)
+
+    def test_unloaded_view_stops_matching_and_reload_replaces_it(self) -> None:
+        flow = make_flow()
+        flow.metadata[addon.META_PRETTY] = '{"request": true}'
+        flow.metadata[addon.META_REQ_REPLACE] = True
+        with mock.patch.object(contentviews, "registry", self.registry):
+            with mock.patch.object(addon, "_CONTENT_VIEW", self.view):
+                addon.done()
+                self.assertIsNone(addon._CONTENT_VIEW)
+                rendered = contentviews.prettify_message(
+                    flow.request, flow, registry=self.registry
+                )
+                self.assertNotEqual(rendered.view_name, "xl-decoded")
+                with mock.patch.object(addon, "get_decode_rules", return_value=[]):
+                    with mock.patch.object(addon.ctx, "log", mock.Mock(), create=True):
+                        addon.load(None)
+                self.assertIsNot(self.registry["xl-decoded"], self.view)
+                rendered = contentviews.prettify_message(
+                    flow.request, flow, registry=self.registry
+                )
+                self.assertEqual(rendered.view_name, "xl-decoded")
+                self.assertEqual(rendered.text, '{"request": true}')
 
 
 class MatchingAndRuntimeTest(unittest.TestCase):
@@ -190,7 +252,7 @@ class TrafficHostLogTest(unittest.TestCase):
             flow = make_flow("api-pan.xunlei.com")
             with mock.patch.object(addon, "TRAFFIC_LOG_DIR", log_dir):
                 with mock.patch.object(
-                    addon, "get_host_map", return_value=addon._DEFAULT_HOST_MAP
+                    addon, "get_host_map", return_value=parse_host_map(addon._DEFAULT_HOST_MAP)
                 ):
                     with mock.patch.object(addon.ctx, "log", mock.Mock(), create=True):
                         addon.request(flow)

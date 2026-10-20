@@ -1,7 +1,8 @@
 """
 mitmproxy addon:
-- host rewrite via host_map.json (hostname→hostname or hostname→IP)
+- host rewrite and connection IP routing via grouped host_map.json
 - generic decode via decode_rules.json (match + extract + pipeline)
+- response rewrite via response_rules.json (match + status/body/headers)
 """
 
 from __future__ import annotations
@@ -9,7 +10,6 @@ from __future__ import annotations
 import base64
 import gzip
 import io
-import ipaddress
 import json
 import os
 import re
@@ -21,14 +21,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from mitmproxy import contentviews, ctx, http
+from mitmproxy import contentviews, ctx, exceptions, http
+from mitmproxy.net.http import url as http_url
+from host_mapping import HostMapConfig, parse_host_map
+from response_rewrite import ResponseRewriter
 
 _LOG_ENV = "XL_STAT_DECODE_LOG"
 _TRAFFIC_LOG_DIR_ENV = "XL_STAT_TRAFFIC_LOG_DIR"
 _HOST_MAP_FILE_ENV = "XL_STAT_HOST_MAP_FILE"
 _DECODE_RULES_FILE_ENV = "XL_STAT_DECODE_RULES_FILE"
+_RESPONSE_RULES_FILE_ENV = "XL_STAT_RESPONSE_RULES_FILE"
 _HOST_MAP_NAME = "host_map.json"
 _DECODE_RULES_NAME = "decode_rules.json"
+_RESPONSE_RULES_NAME = "response_rules.json"
 
 LOG = Path(
     os.environ.get(_LOG_ENV)
@@ -151,7 +156,7 @@ _STATIC_CONTENT_TYPES = (
     "application/vnd.ms-fontobject",
 )
 
-_CONTENT_VIEW: contentviews.View | None = None
+_CONTENT_VIEW: _XlDecodedView | None = None
 
 _DEFAULT_HOST_MAP: dict[str, str] = {
     "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
@@ -185,10 +190,12 @@ _DEFAULT_DECODE_RULES: list[dict[str, Any]] = [
     }
 ]
 
-_HOST_MAP: dict[str, str] | None = None
+_HOST_MAP: HostMapConfig | None = None
 _DECODE_RULES: list[dict[str, Any]] | None = None
 _DECODE_RULES_MTIME: float | None = None
 _DECODE_RULES_PATH: Path | None = None
+_DECODE_RULES_FAILURE: tuple[Path, str] | None = None
+_RESPONSE_REWRITER: ResponseRewriter | None = None
 
 
 def _exe_dir() -> Path:
@@ -197,16 +204,26 @@ def _exe_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-def _parse_host_map_obj(obj: object) -> dict[str, str]:
-    if not isinstance(obj, dict):
-        return {}
-    out: dict[str, str] = {}
-    for k, v in obj.items():
-        src = str(k).strip()
-        dst = str(v).strip()
-        if src and dst:
-            out[src] = dst
-    return out
+def get_response_rewriter() -> ResponseRewriter | None:
+    """Keep the selected file pinned, including across reload errors/deletion."""
+    global _RESPONSE_REWRITER
+    pinned = (os.environ.get(_RESPONSE_RULES_FILE_ENV) or "").strip()
+    path = Path(pinned) if pinned else _exe_dir() / _RESPONSE_RULES_NAME
+    path = path.resolve()
+    if _RESPONSE_REWRITER is not None and _RESPONSE_REWRITER.path == path:
+        return _RESPONSE_REWRITER
+    if not pinned and not path.is_file():
+        return None
+    try:
+        rewriter = ResponseRewriter(path, warn=lambda message: ctx.log.warn(message))
+    except (OSError, ValueError) as e:
+        raise exceptions.OptionsError(f"cannot load selected response config ({path}): {e}") from e
+    _RESPONSE_REWRITER = rewriter
+    return rewriter
+
+
+def _parse_host_map_obj(obj: object) -> HostMapConfig:
+    return parse_host_map(obj)
 
 
 def _strip_jsonc(text: str) -> str:
@@ -265,7 +282,7 @@ def _load_json_file(path: Path) -> Any | None:
         return None
 
 
-def get_host_map() -> dict[str, str]:
+def get_host_map() -> HostMapConfig:
     global _HOST_MAP
     if _HOST_MAP is not None:
         return _HOST_MAP
@@ -273,7 +290,16 @@ def get_host_map() -> dict[str, str]:
     candidates: list[Path] = []
     env_file = (os.environ.get(_HOST_MAP_FILE_ENV) or "").strip()
     if env_file:
-        candidates.append(Path(env_file))
+        path = Path(env_file)
+        try:
+            obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
+            _HOST_MAP = parse_host_map(obj)
+        except Exception as e:  # noqa: BLE001
+            raise exceptions.OptionsError(
+                f"[host-map] cannot load selected config {path}: {e}"
+            ) from e
+        ctx.log.info(f"[host-map] loaded {path} ({len(_HOST_MAP)} entries)")
+        return _HOST_MAP
     candidates.append(_exe_dir() / _HOST_MAP_NAME)
     candidates.append(LOG.parent / _HOST_MAP_NAME)
 
@@ -284,14 +310,17 @@ def get_host_map() -> dict[str, str]:
             continue
         seen.add(key)
         if path.is_file():
-            obj = _load_json_file(path)
-            if obj is None:
-                continue
-            _HOST_MAP = _parse_host_map_obj(obj)
+            try:
+                obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
+                _HOST_MAP = parse_host_map(obj)
+            except Exception as e:  # noqa: BLE001
+                raise exceptions.OptionsError(
+                    f"[host-map] cannot load selected config {path}: {e}"
+                ) from e
             ctx.log.info(f"[host-map] loaded {path} ({len(_HOST_MAP)} entries)")
             return _HOST_MAP
 
-    _HOST_MAP = dict(_DEFAULT_HOST_MAP)
+    _HOST_MAP = parse_host_map(_DEFAULT_HOST_MAP)
     ctx.log.info(f"[host-map] using built-in defaults ({len(_HOST_MAP)} entries)")
     return _HOST_MAP
 
@@ -324,14 +353,53 @@ def _decode_rules_candidates() -> list[Path]:
     candidates: list[Path] = []
     env_file = (os.environ.get(_DECODE_RULES_FILE_ENV) or "").strip()
     if env_file:
-        candidates.append(Path(env_file))
+        return [Path(env_file)]
     candidates.append(_exe_dir() / _DECODE_RULES_NAME)
     candidates.append(LOG.parent / _DECODE_RULES_NAME)
     return candidates
 
 
+def _get_selected_decode_rules(path: Path) -> list[dict[str, Any]]:
+    """Keep the selected environment and its last valid rules during edits."""
+    global _DECODE_RULES, _DECODE_RULES_MTIME, _DECODE_RULES_PATH, _DECODE_RULES_FAILURE
+    has_previous = _DECODE_RULES is not None and _DECODE_RULES_PATH == path
+    try:
+        mtime = path.stat().st_mtime_ns
+        if has_previous and mtime == _DECODE_RULES_MTIME and _DECODE_RULES_FAILURE is None:
+            return _DECODE_RULES
+        obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
+        if isinstance(obj, list):
+            rules = obj
+        elif isinstance(obj, dict):
+            rules = obj.get("rules", [])
+        else:
+            raise ValueError("expected a rules array or an object containing rules")
+        if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
+            raise ValueError("rules must be an array of objects")
+        rules = _normalize_rules(obj)
+    except Exception as e:  # noqa: BLE001
+        message = f"[decode] cannot load selected config {path}: {e}"
+        if not has_previous:
+            raise exceptions.OptionsError(message) from e
+        failure = (path, str(e))
+        if failure != _DECODE_RULES_FAILURE:
+            ctx.log.warn(f"{message}; keeping last valid rules and watching the same file")
+        _DECODE_RULES_FAILURE = failure
+        return _DECODE_RULES
+    _DECODE_RULES = rules
+    _DECODE_RULES_PATH = path
+    _DECODE_RULES_MTIME = mtime
+    _DECODE_RULES_FAILURE = None
+    ctx.log.info(f"[decode] loaded {path} ({len(rules)} enabled rule(s))")
+    return rules
+
+
 def get_decode_rules() -> list[dict[str, Any]]:
     global _DECODE_RULES, _DECODE_RULES_MTIME, _DECODE_RULES_PATH
+
+    env_file = (os.environ.get(_DECODE_RULES_FILE_ENV) or "").strip()
+    if env_file:
+        return _get_selected_decode_rules(Path(env_file))
 
     # Reload when the config file changes (mtime).
     if _DECODE_RULES is not None and _DECODE_RULES_PATH is not None:
@@ -382,74 +450,54 @@ def get_decode_rules() -> list[dict[str, Any]]:
 # ---- host map ----
 
 
-def _is_ip_address(value: str) -> bool:
-    try:
-        ipaddress.ip_address(value)
-        return True
-    except ValueError:
-        return False
-
-
-def _authority_with_host(authority: str, new_host: str) -> str:
-    if not authority:
-        return new_host
-    if authority.startswith("["):
-        return new_host
-    if ":" in authority:
-        _, _, port = authority.rpartition(":")
-        if port.isdigit():
-            return f"{new_host}:{port}"
-    return new_host
-
-
 def _apply_host_map(flow: http.HTTPFlow) -> None:
     src = flow.request.pretty_host
-    dst = get_host_map().get(src)
-    if not dst:
+    logical_host, connection_host = get_host_map().resolve(src)
+    if (logical_host, connection_host) == (src, src):
         return
 
+    _remember_log_identity(flow)
     old_url = flow.request.pretty_url
-    if _is_ip_address(dst):
-        flow.request.host = dst
-        flow.request.headers["Host"] = src
-        if flow.request.authority:
-            flow.request.authority = _authority_with_host(flow.request.authority, src)
-        try:
-            if flow.server_conn is not None:
-                flow.server_conn.sni = src
-        except Exception:  # noqa: BLE001
-            pass
-        flow.metadata["host_map_sni"] = src
-        note = f"host-map {src} → {dst} (IP, Host/SNI kept)"
-    else:
-        flow.request.host = dst
-        flow.request.headers["Host"] = dst
-        if flow.request.authority:
-            auth = flow.request.authority
-            if auth == src or auth.startswith(src + ":"):
-                flow.request.authority = dst + auth[len(src) :]
-        note = f"host-map {src} → {dst}"
+    had_authority = bool(flow.request.authority)
+    # Keep the logical hostname here: mitmproxy 12 derives the new connection's
+    # SNI from request.host after this hook. Only server_connect changes its IP.
+    flow.request.host = logical_host
+    authority = http_url.hostport(
+        flow.request.scheme,
+        f"[{logical_host}]" if ":" in logical_host else logical_host,
+        flow.request.port,
+    )
+    flow.request.host_header = authority
+    if had_authority:
+        flow.request.authority = authority
+    flow.metadata["host_map_sni"] = logical_host
+    note = f"host-map {src} → {logical_host} (connect {connection_host})"
 
     prev = flow.comment or ""
     flow.comment = f"{note}; {prev}" if prev else note
     ctx.log.info(f"[host-map] {note} ({old_url})")
 
 
-def tls_start_server(data) -> None:
-    try:
-        client_sni = getattr(getattr(data, "context", None), "client", None)
-        client_sni = getattr(client_sni, "sni", None) if client_sni else None
-        if not client_sni:
-            return
-        dst = get_host_map().get(client_sni)
-        if not dst or not _is_ip_address(dst):
-            return
-        server = getattr(getattr(data, "context", None), "server", None)
-        if server is not None:
-            server.sni = client_sni
-            ctx.log.info(f"[host-map] upstream SNI kept as {client_sni} (connect {dst})")
-    except Exception as e:  # noqa: BLE001
-        ctx.log.warn(f"[host-map] tls_start_server failed: {e}")
+def server_connect(data) -> None:
+    """Route the rewritten hostname to its IP before TCP and TLS start.
+
+    Never apply host_rewrite here: the request hook already did that once.
+    Using the target hostname instead of client.sni also supports a rewritten
+    target and absolute-form HTTPS requests with no client-side TLS/SNI.
+    """
+    server = data.server
+    if server.address is None:
+        return
+    logical_host, port = server.address
+    destination = get_host_map().connection_host(logical_host)
+    if destination == logical_host:
+        return
+    server.address = (destination, port)
+    server.sni = logical_host
+    ctx.log.info(
+        f"[host-map] connect {logical_host} → {destination}:{port} "
+        f"(Host/SNI {logical_host})"
+    )
 
 
 # ---- generic decode ----
@@ -1019,44 +1067,48 @@ def _want_show_decoded(output: dict[str, Any]) -> bool:
     return True
 
 
-class _XlDecodedView(contentviews.View):
+class _XlDecodedView(contentviews.Contentview):
     """Show decoded request/response text without mutating captured messages."""
 
     name = "xl-decoded"
 
-    def __call__(self, data, *, flow=None, http_message=None, **_unknown):
-        if not flow or http_message is None:
+    def __init__(self) -> None:
+        self.active = True
+
+    def _decoded_text(self, metadata: contentviews.Metadata) -> str | None:
+        flow = metadata.flow
+        http_message = metadata.http_message
+        if not self.active or not isinstance(flow, http.HTTPFlow) or http_message is None:
             return None
         if flow.request is http_message:
-            pretty = flow.metadata.get(META_PRETTY)
-            rule = flow.metadata.get(META_RULE) or "rule"
-            side = "request"
+            return flow.metadata.get(META_PRETTY)
         elif flow.response is http_message:
-            pretty = flow.metadata.get(META_RESP_PRETTY)
-            rule = flow.metadata.get(META_RESP_RULE) or "rule"
-            side = "response"
-        else:
-            return None
+            return flow.metadata.get(META_RESP_PRETTY)
+        return None
+
+    def prettify(self, data: bytes, metadata: contentviews.Metadata) -> str:
+        pretty = self._decoded_text(metadata)
         if not pretty:
-            return None
-        return f"xl-decoded[{rule}/{side}]", contentviews.format_text(pretty)
+            raise ValueError("No decoded HTTP content available for this message")
+        return pretty
 
     def render_priority(
-        self, data, *, flow=None, http_message=None, **_unknown
+        self, data: bytes, metadata: contentviews.Metadata
     ) -> float:
-        if not flow or http_message is None:
-            return 0
+        if not self._decoded_text(metadata):
+            return -1
+        flow = metadata.flow
+        http_message = metadata.http_message
+        assert isinstance(flow, http.HTTPFlow)
         if (
             flow.request is http_message
             and flow.metadata.get(META_REQ_REPLACE)
-            and flow.metadata.get(META_PRETTY)
         ) or (
             flow.response is http_message
             and flow.metadata.get(META_RESP_REPLACE)
-            and flow.metadata.get(META_RESP_PRETTY)
         ):
             return 100
-        return 0
+        return -1
 
 
 def load(_loader) -> None:
@@ -1065,13 +1117,11 @@ def load(_loader) -> None:
     try:
         if _CONTENT_VIEW is None:
             _CONTENT_VIEW = _XlDecodedView()
-            try:
-                contentviews.add(_CONTENT_VIEW)
-            except ValueError:
-                pass
+            contentviews.add(_CONTENT_VIEW)
         ctx.log.info("[decode] contentview xl-decoded registered (display-only)")
         # Eager-load rules so startup log shows whether config is visible.
         get_decode_rules()
+        get_response_rewriter()
     except Exception as e:  # noqa: BLE001
         try:
             ctx.log.warn(f"[decode] load() non-fatal error: {e}")
@@ -1079,13 +1129,21 @@ def load(_loader) -> None:
             pass
 
 
+def configure(_updated) -> None:
+    """Surface invalid selected configs as startup errors before accepting traffic."""
+    if (os.environ.get(_HOST_MAP_FILE_ENV) or "").strip():
+        get_host_map()
+    if (os.environ.get(_DECODE_RULES_FILE_ENV) or "").strip():
+        get_decode_rules()
+    get_response_rewriter()
+
+
 def done() -> None:
     global _CONTENT_VIEW
     if _CONTENT_VIEW is not None:
-        try:
-            contentviews.remove(_CONTENT_VIEW)
-        except Exception:  # noqa: BLE001
-            pass
+        # mitmproxy 12 has no public unregister API. Disable this instance;
+        # loading the addon again replaces it in the registry by name.
+        _CONTENT_VIEW.active = False
         _CONTENT_VIEW = None
 
 
@@ -1446,7 +1504,15 @@ def request(flow: http.HTTPFlow) -> None:
 
 
 def response(flow: http.HTTPFlow) -> None:
-    # Request and response views are metadata-only; captured bytes stay intact.
+    rewriter = get_response_rewriter()
+    if rewriter is not None:
+        name = rewriter.apply(flow)
+        if name is not None:
+            flow.metadata["xl_stat_response_rule"] = name
+            note = f"response rule: {name}"
+            flow.comment = f"{note}; {flow.comment}" if flow.comment else note
+            ctx.log.info(f"[response] applied rule {name}")
+    # Log and decode the actual response that will be sent to the client.
     _safe_traffic_log(flow, side="response")
     _apply_decode_rules(flow, side="response")
 

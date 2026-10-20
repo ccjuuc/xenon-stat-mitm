@@ -10,6 +10,7 @@ datas = [
     ("host_map.json", "."),
     ("env_map.json", "."),
     ("decode_rules.json", "."),
+    ("response_rules.json", "."),
 ]
 binaries = []
 hiddenimports = []

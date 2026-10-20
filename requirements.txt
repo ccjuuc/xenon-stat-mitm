@@ -1,1 +1,1 @@
-mitmproxy>=10.0,<13
+mitmproxy==12.2.3

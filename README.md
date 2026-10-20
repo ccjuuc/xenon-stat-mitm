@@ -17,6 +17,10 @@
 
 会：启动 mitmweb → 设环境变量 → 开迅雷浏览器 → 打开 http://127.0.0.1:8081  
 
+内置 mitmproxy / mitmweb **12.2.3**。可运行 `xl_stat_mitm.exe --version` 查看包内版本。
+mitmweb 12 需要登录令牌；默认启动会自动打开本次带令牌的地址。仅启动代理时，可运行
+`xl_stat_mitm.exe web --open-browser` 自动打开已认证的界面，或使用代理控制台显示的完整地址。
+
 关闭迅雷浏览器后，本工具（含 mitmweb）会自动退出。
 
 解码日志：与 exe **同目录** 的 **`xl_stat_decoded.log`**（规则解码结果）  
@@ -52,20 +56,32 @@ xl_stat_mitm.exe
 
 ## 维护者：打 Windows 包
 
-本机需 Python 3.10+（仅打包机）：
+本机需 Python 3.12+（仅打包机）；当前固定使用 mitmproxy / mitmweb **12.2.3**。
+
+首次准备开发环境（推荐使用项目内虚拟环境）：
 
 ```bat
-cd tools\xl-stat-mitm
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+已有 Python 3.11 或更早版本创建的 `.venv`，需改用 Python 3.12+ 重新创建。然后打包：
+
+```bat
 build_windows.cmd
 ```
 
 产物：`dist\xl_stat_mitm\`（**onedir**，分享整个文件夹）
 
-可选：`set XL_STAT_PYTHON=C:\path\to\python.exe` 再跑 build。
+更新前关闭正在运行的工具。打包先生成到 `build/package/`，成功后更新程序；若目标 EXE 仍在运行，脚本会停止部署并保留新包。`_internal/` 与新包同步并移除过时的运行库，保留 `dist/xl_stat_mitm/` 已有外置配置和日志，不覆盖通用配置及 EXE 专属配置。
+
+`build_windows.cmd` 和 `start.cmd` 优先使用 `XL_STAT_PYTHON`，其次是项目内 `.venv\Scripts\python.exe`，最后查找符合 Python 3.12+ 要求的系统解释器。可选：`set XL_STAT_PYTHON=C:\path\to\python.exe` 再运行脚本。
 
 ---
 
 ## 开发用（需本机 Python）
+
+需要 Python 3.12+。Windows 可按上面的步骤准备 `.venv`，然后：
 
 ```bat
 start.cmd
@@ -81,13 +97,77 @@ python3 xl_stat_mitm.py start --browser=/path/to/app --xl-player-dev-url=http://
 ./start.sh --browser=/path/to/app
 ```
 
-依赖：`pip install -r requirements.txt`（`start` 时也会自动装）。
+macOS / Linux 可先运行 `python3 -m venv .venv`，再运行 `.venv/bin/python -m pip install -r requirements.txt`。`start.sh` 同样优先使用 `XL_STAT_PYTHON`，其次使用项目 `.venv`，最后查找 Python 3.12+ 的系统解释器。
+
+依赖：`python -m pip install -r requirements.txt`（`start` 时也会自动装）；安装依赖时使用与启动脚本相同的解释器。
+
+---
+
+## 按 EXE 和序号／名称选择配置
+
+四类配置统一受 `--exe-index` 控制，文件都放在 **xl_stat_mitm.exe 同目录**（源码运行时放在脚本同目录）。EXE 名称取目标程序文件名，去掉 `.exe`，例如 `XunleiBrowser.exe`：
+
+| 用途 | 通用默认文件 | 进程默认文件 | test 配置示例 |
+|------|--------------|--------------|----------------|
+| 域名映射 | `host_map.json` | `XunleiBrowser_host_map.json` | `XunleiBrowser_test_host_map.json` |
+| 浏览器环境变量 | `env_map.json` | `XunleiBrowser_env_map.json` | `XunleiBrowser_test_env_map.json` |
+| 解码规则 | `decode_rules.json` | `XunleiBrowser_decode_rules.json` | `XunleiBrowser_test_decode_rules.json` |
+| 响应改写 | `response_rules.json` | `XunleiBrowser_response_rules.json` | `XunleiBrowser_test_response_rules.json` |
+
+| 启动方式 | 选择规则 |
+|----------|----------|
+| `--exe-index=1` | 每类分别按「该 EXE 第 1 套文件 → 该 EXE 无序号的进程默认文件 → 通用默认文件」选择 |
+| `--exe-index=test` | 每类分别按「该 EXE 的 test 文件 → 该 EXE 的进程默认文件 → 通用默认文件」选择 |
+| 不传 `--exe-index`，存在该 EXE 的编号配置 | 从四类文件中取一个统一的最大序号；每类按「该序号文件 → 进程默认文件 → 通用默认文件」选择 |
+| 不传 `--exe-index`，该 EXE 没有任何编号配置 | 每类先找无序号的 `<EXE>_<文件名>`，例如 `XunleiBrowser_env_map.json`；缺少的回退到对应的通用默认文件 |
+| `web` / `dump` 未指定 EXE 和序号 | 四类均使用通用默认文件 |
+
+序号为不带前导零的正整数，按数字比较，`10` 大于 `9`。显式指定序号时，**不会改用其他序号**。例如存在 `XunleiBrowser_2_env_map.json` 和 `XunleiBrowser_1_host_map.json`，自动选择时统一使用序号 2：环境变量用前者，域名映射因缺少序号 2 文件而依次查找 `XunleiBrowser_host_map.json`、`host_map.json`，不会使用序号 1 的文件。
+
+也支持 `test`、`online`、`qa-2` 等名称：以英文字母开头，后续可包含英文字母、数字、`_` 和 `-`，文件名匹配不区分大小写。名称配置必须显式指定，**不参与自动最大序号选择**；只存在名称配置而未传参数时，使用进程默认／通用默认。`test` 是独立名称，不是序号 `1` 的别名；缺少它时仍按上述三级规则回退。
+
+因此 `host_map.json` 是所有进程的通用默认，`XunleiBrowser_host_map.json` 是迅雷浏览器的进程默认：后者存在时优先于前者。环境变量、解码规则和响应改写采用相同的三级回退。
+
+每类只加载一份文件，不叠加内容。空配置合法：`host_map` / `env_map` 可写成 `{}`，解码规则和响应改写可写成 `{"rules": []}`。选中文件内容有误则报错，不切换其他环境；对应通用文件也不存在时，沿用打包资源或内置默认生成配置。启动日志显示实际加载路径，代理子进程沿用本次选定的文件。
+
+### 测试与线上共用一套程序
+
+只需为有差异的配置提供编号或名称文件，共用的配置保留通用默认。例如测试与线上仅域名映射不同：
+
+```text
+xl_stat_mitm.exe
+_internal/
+host_map.json                      # 通用默认，建议为 {}
+env_map.json                       # 两种环境共用
+decode_rules.json                  # 两种环境共用
+response_rules.json                # 默认禁用的响应改写示例
+XunleiBrowser_test_host_map.json    # 测试域名映射
+XunleiBrowser_online_host_map.json  # 线上，内容为 {}
+```
+
+```bat
+REM 测试：test 域名映射，其余使用通用配置
+xl_stat_mitm.exe --exe-index=test
+
+REM 线上：online 域名映射，其余使用通用配置
+xl_stat_mitm.exe --exe-index=online
+
+REM 也可指定目标程序；其余浏览器参数照常转传
+xl_stat_mitm.exe --exe="G:\xl-browser\src\out\release_64\XunleiBrowser.exe" --exe-index=1 --xl-bookmark-test-env --remote-debugging-port=9223
+
+REM 仅启动代理，也可以指定配置所属的 EXE 和序号
+xl_stat_mitm.exe web --exe=chrome.exe --exe-index=2
+```
+
+如果测试环境的环境变量也不同，再添加 `XunleiBrowser_test_env_map.json`；解码规则和响应改写同理。该文件需包含本环境完整配置，不会与通用文件合并。原有数字序号和 `XunleiBrowser_1_host_map.json` 等文件继续支持。
+
+`start`（默认命令）、`browser`、`web`、`dump` 都支持 `--exe-index`。`browser` 只应用所选环境变量来启动浏览器，不会更改已运行代理的域名映射、解码规则或响应改写；需要同时切换时重新运行 `start`。这些选项负责选择配置，不会自动添加目标程序自身的测试环境开关。
 
 ---
 
 ## 浏览器环境变量（可配置）
 
-启动浏览器时**自动加载 exe 同目录**的 `env_map.json`（不存在则自动生成）：
+启动浏览器时按上述规则加载 `env_map.json` 或对应的 EXE / 序号／名称配置。默认内容：
 
 ```json
 {
@@ -113,9 +193,45 @@ python3 xl_stat_mitm.py start --browser=/path/to/app --xl-player-dev-url=http://
 
 ## 域名映射（自动加载）
 
-启动时**自动加载 exe 同目录**的 `host_map.json`（不存在则自动生成默认内容）。
+按上述规则加载 `host_map.json` 或对应的 EXE / 序号／名称配置。同名 EXE 共用这组配置，可用序号或名称区分。文件内分成两组：
 
-支持两种写法（值类型自动识别）：
+```jsonc
+{
+  "hosts": {
+    // 指定连接 IP，保留逻辑域名的 Host / SNI
+    "login.xunlei.com": "39.108.58.239",
+    "pan.xunlei.com": "10.10.63.137"
+  },
+  "host_rewrite": {
+    // 替换逻辑域名，同时修改上游 Host / SNI
+    "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn"
+  }
+}
+```
+
+| 分组 | 内容 | 行为 |
+|------|------|------|
+| `hosts` | 域名 → IPv4 / IPv6 地址 | 连接指定 IP，保留逻辑域名的 Host / SNI |
+| `host_rewrite` | 域名 A → 域名 B | 将上游逻辑域名、Host / SNI 改为 B |
+
+**先执行一次 `host_rewrite`，再用改写后的域名查询 `hosts`。** 例如同时指定域名替换和连接 IP：
+
+```json
+{
+  "hosts": {
+    "api-alpha-drive.office.k8s.xunlei.cn": "10.10.63.137"
+  },
+  "host_rewrite": {
+    "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn"
+  }
+}
+```
+
+请求 `https://api-pan.xunlei.com/api` 时，上游 Host / SNI 为 `api-alpha-drive.office.k8s.xunlei.cn`，实际连接 `10.10.63.137`。若 `hosts` 没有改写后的域名 B，则按 B 正常解析，**不会回退到 `hosts[A]`**。`host_rewrite` 不递归：即使另有 B → C，也只执行 A → B；没有域名替换时，直接查原域名的 `hosts`。
+
+两组共用同一份文件和 `--exe-index` 选择结果，仍按「指定序号／名称文件 → 进程默认文件 → 通用默认文件」整文件回退。选中文件缺少某组时，该组视为空；空组不会从默认配置补充条目。写成 `{}` 或 `{"hosts": {}, "host_rewrite": {}}` 可全部禁用。
+
+**兼容旧的扁平格式**，目标值为 IP 的条目归入 `hosts`，目标值为域名的条目归入 `host_rewrite`：
 
 ```json
 {
@@ -124,30 +240,134 @@ python3 xl_stat_mitm.py start --browser=/path/to/app --xl-player-dev-url=http://
 }
 ```
 
-| 值类型 | 行为 |
-|--------|------|
-| 域名 | 改写上游 Host / 连接目标 |
-| IP | hosts 风格：连到该 IP，保留原域名 Host/SNI |
+归类后同样按「一次域名替换 → 查询连接 IP」执行，因此旧格式中的 A → B 和 B → IP 也可以组合生效。
 
-改映射：直接编辑 `dist\xl_stat_mitm\host_map.json`。  
-禁用某条：前面加 `//` 注释（支持 JSONC）：
+改映射时，直接编辑启动日志中显示的配置文件。支持 JSONC 的 `//` 和 `/* */` 注释，可注释单条映射来禁用；`decode_rules.json` / `env_map.json` / `response_rules.json` 同样支持这些注释。
 
-```json
-{
-  // "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
-  "login.xunlei.com": "39.108.58.239"
-}
-```
-
-全部禁用：写成 `{}`，或把条目都注释掉。  
-`decode_rules.json` / `env_map.json` 同样支持 `//` 与 `/* */`。  
-修改后需**重启 mitmweb**才会生效（`decode_rules` 会按文件变更重载）。
+域名映射在启动时加载，修改后需**重启 mitmweb**才会生效。`decode_rules` 和 `response_rules` 仍按各自文件变更热加载。解码规则在运行中被删除或暂时写坏时，会警告并保留上一次有效规则；文件修复后继续从原路径重载，不切换到默认配置。
 
 ---
 
-## 解码规则（通用可配置）
+## 响应改写（修改返回内容和状态码）
 
-启动时**自动加载 exe 同目录**的 `decode_rules.json`。默认包含迅数 `data_list` 规则，可自行增删：
+`response_rules.json` 会**真正修改返回给客户端的响应**。服务器仍会收到并执行请求，代理收到响应后再改写；它不是跳过服务器的本地 mock。`decode_rules.json` 则只负责解码展示，不修改实际流量。
+
+配置按前述三级规则选择。例如用 `--exe-index=test` 启动时，依次查找 `XunleiBrowser_test_response_rules.json`、`XunleiBrowser_response_rules.json`、`response_rules.json`，只加载其中一份。默认文件附带 9 条带中文注释的常用示例，全部为 `enabled: false`，因此默认不改流量。选择需要的示例，调整匹配条件及返回内容后再启用。
+
+| 示例 | 匹配路径 | 修改效果 |
+|------|----------|----------|
+| `01-api-status-400` | `/api` | 仅将状态码改为 400 |
+| `02-token-json` | `/token` | 替换完整 token JSON，保留状态码 |
+| `03-error-status-and-json` | `/api/error` | 返回 401 和登录过期 JSON |
+| `04-plain-text` | `/health` | 返回纯文本 `OK` |
+| `05-empty-json-list` | `/api/list` | 返回空数组 `[]` |
+| `06-response-headers` | `/api/cache` | 设置禁止缓存等响应头，删除 ETag / Last-Modified |
+| `07-match-host-method-path-and-status` | `/api/items/数字ID` | 限定域名、GET/POST 和原始 500/502/503，改为 200 和示例 JSON |
+| `08-no-content-204` | `/api/empty` | 返回 204，自动清空正文 |
+| `09-redirect-302` | `/old-path` | 返回 302 和 Location，清空正文 |
+
+示例 07 限定 `api.example.com`；其余示例默认不限制域名，可在 `match` 中增加 `host_exact`。未指定方法则匹配所有方法。`json` / `body` 是整段替换，不会合并原 JSON 字段。
+
+### 修改指定接口的响应
+
+将以下内容保存为 EXE 同目录的 `XunleiBrowser_test_response_rules.json`，把域名和路径改成实际接口：
+
+```json
+{
+  "rules": [
+    {
+      "name": "example-response-rewrite",
+      "enabled": true,
+      "match": {
+        "host_exact": "api.example.com",
+        "path_exact": "/api/example",
+        "method": "GET"
+      },
+      "response": {
+        "status_code": 200,
+        "json": {
+          "code": 0,
+          "message": "mock response"
+        },
+        "headers": {
+          "Content-Type": "application/json; charset=utf-8"
+        }
+      }
+    }
+  ]
+}
+```
+
+```bat
+xl_stat_mitm.exe --exe-index=test
+```
+
+然后重新触发该 GET 请求；例如 `https://api.example.com/api/example?page=1` 也会命中，因为 `path_exact` 不包含 query。此功能需要启动包含响应改写功能的新版程序。启动后，编辑日志中显示的所选配置文件会自动重载，后续响应使用新规则；已经完成的请求不受影响。文件临时损坏或被删除时，保留上一次有效规则并警告，修复后继续从同一路径加载。要切换配置名称或加载另一文件，需要重新启动。
+
+### 匹配条件与处理顺序
+
+| `match` 字段 | 含义 |
+|-------------|------|
+| `host_exact` | 客户端请求的域名，不区分大小写 |
+| `path_exact` | 精确路径，不含 `?` 之后的 query |
+| `path_contains` / `path_regex` | 路径包含文本／正则匹配，包含 query |
+| `url_exact` / `url_contains` / `url_regex` | 完整 URL 精确／包含／正则匹配 |
+| `method` | 请求方法，例如 `GET`、`POST`，不区分大小写 |
+| `status_code` | 改写前的响应状态码，例如 `500` |
+
+Host 和 URL 使用客户端的原始目标，`host_map` 改写上游目标不影响匹配。每个字段可以是单个值或数组；**不同字段必须同时满足，同一数组内任意一个值匹配即可**。例如 `"method": ["GET", "POST"]`、`"status_code": [500, 502]`。
+
+规则从上到下检查，**第一条启用且匹配的规则生效**，不继续叠加后续规则。每条规则至少提供一个匹配条件和一个改写动作。
+
+### 仅修改状态码或正文
+
+保留上例的 `name`、`enabled` 和 `match`，按需替换整个 `response` 对象。
+
+只改状态码，保留原正文：
+
+```json
+"response": { "status_code": 503 }
+```
+
+只替换 JSON 正文，保留原状态码：
+
+```json
+"response": {
+  "json": { "code": 0, "data": [] },
+  "headers": { "Content-Type": "application/json; charset=utf-8" }
+}
+```
+
+替换为 UTF-8 文本，同时设置或删除响应头：
+
+```json
+"response": {
+  "body": "temporarily unavailable",
+  "headers": {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-store",
+    "ETag": null
+  }
+}
+```
+
+`status_code` 为 200–599 的整数。`json` 可以是任意 JSON 值，包括数组和 `null`；`body` 必须是字符串，二者不能同时设置，都是**替换整个正文**。`headers` 中字符串表示设置响应头，`null` 表示删除。HEAD 请求及 204、205、304 状态遵循无正文规则，不会发送配置中的正文。
+
+### 关闭规则与线上隔离
+
+关闭单条规则，将其 `enabled` 改为 `false`；关闭所选文件全部改写，保存为：
+
+```json
+{ "rules": [] }
+```
+
+例如创建 `XunleiBrowser_online_response_rules.json`，内容为上述空规则，然后使用 `--exe-index=online` 启动。空配置会停止回退，因此即使通用 `response_rules.json` 有启用的规则，线上也不会加载它。删除所选文件在本次运行中会保留旧规则，下次启动则重新按三级规则选择，**不能用删除文件代替关闭规则**。
+
+---
+
+## 解码规则（可配置）
+
+启动时按上述规则加载 `decode_rules.json` 或对应的 EXE / 序号／名称配置，并监控所选文件的变更以重载规则。默认包含迅数 `data_list` 规则，可自行增删：
 
 ```json
 {
