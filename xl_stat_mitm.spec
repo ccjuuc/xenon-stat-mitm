@@ -7,13 +7,9 @@ block_cipher = None
 
 datas = [
     ("decode_xl_stat_mitm.py", "."),
-    ("host_map.json", "."),
-    ("env_map.json", "."),
-    ("browser_args.json", "."),
-    ("XunleiBrowser_test_browser_args.json", "."),
-    ("XunleiBrowser_online_browser_args.json", "."),
-    ("decode_rules.json", "."),
-    ("response_rules.json", "."),
+    ("config.json", "."),
+    ("XunleiBrowser_test_config.json", "."),
+    ("XunleiBrowser_online_config.json", "."),
 ]
 binaries = []
 hiddenimports = []

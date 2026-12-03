@@ -13,6 +13,7 @@ from mitmproxy import connection, contentviews, http
 import decode_xl_stat_mitm as addon
 import xl_stat_mitm
 from host_mapping import parse_host_map
+from config_store import read_section
 
 
 def make_flow(host: str = "rcv-x.xunlei.com") -> http.HTTPFlow:
@@ -157,9 +158,10 @@ class DisplayOnlyViewTest(unittest.TestCase):
 class MatchingAndRuntimeTest(unittest.TestCase):
     def test_default_host_match_rejects_suffix_domain(self) -> None:
         flow = make_flow("rcv-x.xunlei.com.example.net")
+        rules = read_section(Path(__file__).resolve().parent.parent / "config.json", "decode_rules")["rules"]
         self.assertFalse(
             addon._rule_matches(
-                flow, addon._DEFAULT_DECODE_RULES[0], side="request"
+                flow, rules[0], side="request"
             )
         )
 
@@ -252,10 +254,13 @@ class TrafficHostLogTest(unittest.TestCase):
             flow = make_flow("api-pan.xunlei.com")
             with mock.patch.object(addon, "TRAFFIC_LOG_DIR", log_dir):
                 with mock.patch.object(
-                    addon, "get_host_map", return_value=parse_host_map(addon._DEFAULT_HOST_MAP)
+                    addon, "get_host_map", return_value=parse_host_map({
+                        "host_rewrite": {"api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn"},
+                    })
                 ):
-                    with mock.patch.object(addon.ctx, "log", mock.Mock(), create=True):
+                    with mock.patch.object(addon.ctx, "log", mock.Mock(), create=True), mock.patch.object(addon, "get_decode_rules", return_value=[]):
                         addon.request(flow)
+            self.assertEqual(flow.request.host, "api-alpha-drive.office.k8s.xunlei.cn")
             path = log_dir / "api-pan.xunlei.com.log"
             self.assertTrue(path.is_file())
             text = path.read_text(encoding="utf-8")

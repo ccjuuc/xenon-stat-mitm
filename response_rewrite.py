@@ -22,6 +22,7 @@ _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 _ENTITY_HEADERS = (
     "content-encoding", "content-length", "transfer-encoding", "trailer",
     "etag", "content-md5", "digest", "content-digest", "repr-digest",
+    "content-range", "accept-ranges",
 )
 
 
@@ -109,12 +110,16 @@ def _status(value: Any, minimum: int, where: str) -> None:
 
 
 def load_rules_file(path: Path) -> list[dict]:
-    """Load and validate the entire JSONC file; never accept partial rules."""
-    document = json.loads(
-        _jsonc(Path(path).read_text(encoding="utf-8-sig")),
-        object_pairs_hook=_unique_object,
-        parse_constant=_reject_constant,
-    )
+    """Read the response section of one selected unified config."""
+    # config_store also uses this module's JSONC parser and document validator.
+    # Import lazily to keep both modules independently importable.
+    from config_store import read_section
+
+    return validate_rules_document(read_section(path, "response_rules"))
+
+
+def validate_rules_document(document: Any) -> list[dict]:
+    """Validate all response rules without performing file I/O."""
     _keys(document, {"rules"}, "Configuration")
     if not isinstance(document.get("rules"), list):
         raise ValueError("Configuration.rules must be an array")
@@ -154,6 +159,11 @@ def load_rules_file(path: Path) -> list[dict]:
             _status(response["status_code"], 200, f"{where}.response.status_code")
         if "json" in response and "body" in response:
             raise ValueError(f"{where}.response.json and body are mutually exclusive")
+        if response.get("status_code") == 206 and ("json" in response or "body" in response):
+            raise ValueError(
+                f"{where}.response cannot combine status_code 206 with a complete body replacement; "
+                "use status_code 200 or omit it"
+            )
         if "json" in response:
             # Also reject overflow-to-infinity numbers and unpaired surrogates.
             try:
@@ -176,6 +186,11 @@ def load_rules_file(path: Path) -> list[dict]:
                 if not _HEADER_NAME.fullmatch(key) or key.lower() in seen:
                     raise ValueError(f"{where}.response.headers has an invalid or repeated name")
                 seen.add(key.lower())
+                if key.lower() == "content-encoding":
+                    raise ValueError(
+                        f"{where}.response.headers cannot modify Content-Encoding; "
+                        "body/json replacements automatically remove the original encoding"
+                    )
                 if value is not None and (
                     not isinstance(value, str)
                     or any(ord(ch) < 32 and ch != "\t" or ord(ch) == 127 for ch in value)
@@ -233,14 +248,19 @@ def _without(headers: http.Headers, keys: tuple[str, ...]) -> None:
 
 def _rewrite(flow: http.HTTPFlow, action: dict) -> http.Response:
     response = flow.response.copy()
-    if "status_code" in action:
-        response.status_code = action["status_code"]
+    body_changed = "json" in action or "body" in action
+    status_code = action.get("status_code")
+    if status_code is None and body_changed and response.status_code == 206:
+        # Replacement bodies describe a complete representation, not the
+        # original byte range or multipart boundary supplied by the server.
+        status_code = 200
+    if status_code is not None:
+        response.status_code = status_code
         try:
             response.reason = HTTPStatus(response.status_code).phrase
         except ValueError:
             response.reason = ""
 
-    body_changed = "json" in action or "body" in action
     body = response.raw_content
     if "json" in action:
         body = json.dumps(action["json"], ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -248,6 +268,8 @@ def _rewrite(flow: http.HTTPFlow, action: dict) -> http.Response:
     elif "body" in action:
         body = action["body"].encode("utf-8")
         content_type = response.headers.get("content-type", "text/plain")
+        if content_type.split(";", 1)[0].strip().lower() == "multipart/byteranges":
+            content_type = "text/plain"
         content_type = re.sub(r';\s*charset\s*=\s*(?:"[^"]*"|[^;]*)', "", content_type, flags=re.I)
         response.headers["content-type"] = content_type + "; charset=utf-8"
 
@@ -256,6 +278,9 @@ def _rewrite(flow: http.HTTPFlow, action: dict) -> http.Response:
             _without(response.headers, (key,))
         else:
             response.headers[key] = value
+
+    if flow.response.status_code == 206 and response.status_code != 206:
+        _without(response.headers, ("content-range", "accept-ranges"))
 
     no_body_status = response.status_code in {204, 205, 304}
     head = flow.request.method.upper() == "HEAD"

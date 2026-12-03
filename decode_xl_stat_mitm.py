@@ -1,8 +1,8 @@
 """
 mitmproxy addon:
-- host rewrite and connection IP routing via grouped host_map.json
-- generic decode via decode_rules.json (match + extract + pipeline)
-- response rewrite via response_rules.json (match + status/body/headers)
+- host rewrite and connection IP routing via the host_map config section
+- generic decode via the decode_rules section (match + extract + pipeline)
+- response rewrite via the response_rules section (match + status/body/headers)
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import re
 import sys
 import threading
 import urllib.parse
+import weakref
 import zlib
 from datetime import datetime
 from pathlib import Path
@@ -23,17 +24,17 @@ from typing import Any
 
 from mitmproxy import contentviews, ctx, exceptions, http
 from mitmproxy.net.http import url as http_url
+from mitmproxy.net.http.headers import infer_content_encoding
 from host_mapping import HostMapConfig, parse_host_map
-from response_rewrite import ResponseRewriter
+from response_rewrite import ResponseRewriter, _jsonc
+from config_store import CONFIG_FILENAME, read_section, validate_decode_rules
 
 _LOG_ENV = "XL_STAT_DECODE_LOG"
 _TRAFFIC_LOG_DIR_ENV = "XL_STAT_TRAFFIC_LOG_DIR"
 _HOST_MAP_FILE_ENV = "XL_STAT_HOST_MAP_FILE"
 _DECODE_RULES_FILE_ENV = "XL_STAT_DECODE_RULES_FILE"
 _RESPONSE_RULES_FILE_ENV = "XL_STAT_RESPONSE_RULES_FILE"
-_HOST_MAP_NAME = "host_map.json"
-_DECODE_RULES_NAME = "decode_rules.json"
-_RESPONSE_RULES_NAME = "response_rules.json"
+_UNIFIED_CONFIG_NAME = CONFIG_FILENAME
 
 _DEFAULT_LOG_DIR = (
     Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -58,6 +59,9 @@ META_RESP_RULE = "xl_stat_resp_decode_rule"
 META_RESP_REPLACE = "xl_stat_replace_response"
 META_LOG_HOST = "xl_stat_log_host"
 META_LOG_URL = "xl_stat_log_url"
+META_HOST_DESTINATION = "xl_stat_host_destination"
+
+_SERVER_ADDRESSES = weakref.WeakKeyDictionary()
 
 _LOG_LOCK = threading.Lock()
 _TEXT_CONTENT_TYPES = (
@@ -159,38 +163,6 @@ _STATIC_CONTENT_TYPES = (
 
 _CONTENT_VIEW: _XlDecodedView | None = None
 
-_DEFAULT_HOST_MAP: dict[str, str] = {
-    "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
-    "api-shoulei-ssl.xunlei.com": "test.api-shoulei-ssl.xunlei.com",
-}
-
-_DEFAULT_DECODE_RULES: list[dict[str, Any]] = [
-    {
-        "name": "xl-stat-data-list",
-        "enabled": True,
-        "match": {
-            "host_exact": ["rcv-x.xunlei.com"],
-            "method": ["POST"],
-        },
-        "extract": {
-            "from": "form",
-            "field": "data_list",
-        },
-        "on": "request",
-        "pipeline": ["urldecode", "base64", "gzip", "json"],
-        "output": {
-            "log": True,
-            "show_decoded": True,
-        },
-        "limits": {
-            "max_input_bytes": DEFAULT_MAX_INPUT_BYTES,
-            "max_output_bytes": DEFAULT_MAX_OUTPUT_BYTES,
-            "log_rotate_bytes": DEFAULT_LOG_ROTATE_BYTES,
-            "log_backups": DEFAULT_LOG_BACKUPS,
-        },
-    }
-]
-
 _HOST_MAP: HostMapConfig | None = None
 _DECODE_RULES: list[dict[str, Any]] | None = None
 _DECODE_RULES_MTIME: float | None = None
@@ -210,16 +182,28 @@ def _config_dir_near_log() -> Path:
     return LOG.parent.parent if LOG.parent.name.casefold() == "xl_stat_logs" else LOG.parent
 
 
+def _standalone_unified_config() -> Path | None:
+    for directory in (_exe_dir(), _config_dir_near_log()):
+        path = directory / _UNIFIED_CONFIG_NAME
+        if path.is_file():
+            return path
+    return None
+
+
 def get_response_rewriter() -> ResponseRewriter | None:
     """Keep the selected file pinned, including across reload errors/deletion."""
     global _RESPONSE_REWRITER
     pinned = (os.environ.get(_RESPONSE_RULES_FILE_ENV) or "").strip()
-    path = Path(pinned) if pinned else _exe_dir() / _RESPONSE_RULES_NAME
+    if not pinned and _RESPONSE_REWRITER is not None:
+        # An unpinned addon still keeps the file chosen on its first load.
+        # Deletion or a bad edit must not switch to a different profile.
+        return _RESPONSE_REWRITER
+    path = Path(pinned) if pinned else (
+        _standalone_unified_config() or _exe_dir() / _UNIFIED_CONFIG_NAME
+    )
     path = path.resolve()
     if _RESPONSE_REWRITER is not None and _RESPONSE_REWRITER.path == path:
         return _RESPONSE_REWRITER
-    if not pinned and not path.is_file():
-        return None
     try:
         rewriter = ResponseRewriter(path, warn=lambda message: ctx.log.warn(message))
     except (OSError, ValueError) as e:
@@ -233,59 +217,12 @@ def _parse_host_map_obj(obj: object) -> HostMapConfig:
 
 
 def _strip_jsonc(text: str) -> str:
-    """Strip // and /* */ comments and trailing commas (JSONC-lite)."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_str = False
-    escape = False
-    while i < n:
-        ch = text[i]
-        if in_str:
-            out.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] not in "\r\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i = min(i + 2, n)
-            continue
-        out.append(ch)
-        i += 1
-    stripped = "".join(out)
-    # trailing commas before } or ]
-    stripped = re.sub(r",(\s*[}\]])", r"\1", stripped)
-    return stripped
+    """Use the same string-preserving JSONC parser as the launcher and rules."""
+    return _jsonc(text)
 
 
 def _loads_jsonc(text: str) -> Any:
     return json.loads(_strip_jsonc(text))
-
-
-def _load_json_file(path: Path) -> Any | None:
-    try:
-        # utf-8-sig: tolerate BOM from some Windows editors
-        return _loads_jsonc(path.read_text(encoding="utf-8-sig"))
-    except Exception as e:  # noqa: BLE001
-        ctx.log.warn(f"[config] failed to read {path}: {e}")
-        return None
 
 
 def get_host_map() -> HostMapConfig:
@@ -293,41 +230,17 @@ def get_host_map() -> HostMapConfig:
     if _HOST_MAP is not None:
         return _HOST_MAP
 
-    candidates: list[Path] = []
     env_file = (os.environ.get(_HOST_MAP_FILE_ENV) or "").strip()
-    if env_file:
-        path = Path(env_file)
-        try:
-            obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
-            _HOST_MAP = parse_host_map(obj)
-        except Exception as e:  # noqa: BLE001
-            raise exceptions.OptionsError(
-                f"[host-map] cannot load selected config {path}: {e}"
-            ) from e
-        ctx.log.info(f"[host-map] loaded {path} ({len(_HOST_MAP)} entries)")
-        return _HOST_MAP
-    candidates.append(_exe_dir() / _HOST_MAP_NAME)
-    candidates.append(_config_dir_near_log() / _HOST_MAP_NAME)
-
-    seen: set[str] = set()
-    for path in candidates:
-        key = str(path.resolve()) if path.exists() else str(path)
-        if key in seen:
-            continue
-        seen.add(key)
-        if path.is_file():
-            try:
-                obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
-                _HOST_MAP = parse_host_map(obj)
-            except Exception as e:  # noqa: BLE001
-                raise exceptions.OptionsError(
-                    f"[host-map] cannot load selected config {path}: {e}"
-                ) from e
-            ctx.log.info(f"[host-map] loaded {path} ({len(_HOST_MAP)} entries)")
-            return _HOST_MAP
-
-    _HOST_MAP = parse_host_map(_DEFAULT_HOST_MAP)
-    ctx.log.info(f"[host-map] using built-in defaults ({len(_HOST_MAP)} entries)")
+    path = Path(env_file) if env_file else (
+        _standalone_unified_config() or _exe_dir() / _UNIFIED_CONFIG_NAME
+    )
+    try:
+        _HOST_MAP = parse_host_map(read_section(path, "host_map"))
+    except Exception as e:  # noqa: BLE001
+        raise exceptions.OptionsError(
+            f"[host-map] cannot load selected config {path}: {e}"
+        ) from e
+    ctx.log.info(f"[host-map] loaded {path} ({len(_HOST_MAP)} entries)")
     return _HOST_MAP
 
 
@@ -355,16 +268,6 @@ def _normalize_rules(obj: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _decode_rules_candidates() -> list[Path]:
-    candidates: list[Path] = []
-    env_file = (os.environ.get(_DECODE_RULES_FILE_ENV) or "").strip()
-    if env_file:
-        return [Path(env_file)]
-    candidates.append(_exe_dir() / _DECODE_RULES_NAME)
-    candidates.append(_config_dir_near_log() / _DECODE_RULES_NAME)
-    return candidates
-
-
 def _get_selected_decode_rules(path: Path) -> list[dict[str, Any]]:
     """Keep the selected environment and its last valid rules during edits."""
     global _DECODE_RULES, _DECODE_RULES_MTIME, _DECODE_RULES_PATH, _DECODE_RULES_FAILURE
@@ -373,16 +276,7 @@ def _get_selected_decode_rules(path: Path) -> list[dict[str, Any]]:
         mtime = path.stat().st_mtime_ns
         if has_previous and mtime == _DECODE_RULES_MTIME and _DECODE_RULES_FAILURE is None:
             return _DECODE_RULES
-        obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
-        if isinstance(obj, list):
-            rules = obj
-        elif isinstance(obj, dict):
-            rules = obj.get("rules", [])
-        else:
-            raise ValueError("expected a rules array or an object containing rules")
-        if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
-            raise ValueError("rules must be an array of objects")
-        rules = _normalize_rules(obj)
+        rules = _normalize_rules(validate_decode_rules(read_section(path, "decode_rules")))
     except Exception as e:  # noqa: BLE001
         message = f"[decode] cannot load selected config {path}: {e}"
         if not has_previous:
@@ -401,56 +295,14 @@ def _get_selected_decode_rules(path: Path) -> list[dict[str, Any]]:
 
 
 def get_decode_rules() -> list[dict[str, Any]]:
-    global _DECODE_RULES, _DECODE_RULES_MTIME, _DECODE_RULES_PATH
-
     env_file = (os.environ.get(_DECODE_RULES_FILE_ENV) or "").strip()
     if env_file:
         return _get_selected_decode_rules(Path(env_file))
-
-    # Reload when the config file changes (mtime).
-    if _DECODE_RULES is not None and _DECODE_RULES_PATH is not None:
-        try:
-            mtime = _DECODE_RULES_PATH.stat().st_mtime
-        except OSError:
-            mtime = None
-        if mtime is not None and mtime == _DECODE_RULES_MTIME:
-            return _DECODE_RULES
-        _DECODE_RULES = None
-        _DECODE_RULES_MTIME = None
-        _DECODE_RULES_PATH = None
-
-    seen: set[str] = set()
-    for path in _decode_rules_candidates():
-        key = str(path.resolve()) if path.exists() else str(path)
-        if key in seen:
-            continue
-        seen.add(key)
-        if not path.is_file():
-            continue
-        obj = _load_json_file(path)
-        if obj is None:
-            # parse failed — try next candidate instead of using empty rules
-            continue
-        rules = _normalize_rules(obj)
-        _DECODE_RULES = rules
-        _DECODE_RULES_PATH = path
-        try:
-            _DECODE_RULES_MTIME = path.stat().st_mtime
-        except OSError:
-            _DECODE_RULES_MTIME = None
-        ctx.log.info(f"[decode] loaded {path} ({len(rules)} enabled rule(s))")
-        for rule in rules:
-            name = rule.get("name") or "?"
-            side = _rule_side(rule)
-            match = rule.get("match") or {}
-            ctx.log.info(f"[decode]   - {name}/{side} match={match}")
-        return _DECODE_RULES
-
-    _DECODE_RULES = list(_DEFAULT_DECODE_RULES)
-    _DECODE_RULES_PATH = None
-    _DECODE_RULES_MTIME = None
-    ctx.log.info(f"[decode] using built-in defaults ({len(_DECODE_RULES)} rules)")
-    return _DECODE_RULES
+    if _DECODE_RULES_PATH is not None:
+        return _get_selected_decode_rules(_DECODE_RULES_PATH)
+    return _get_selected_decode_rules(
+        _standalone_unified_config() or _exe_dir() / _UNIFIED_CONFIG_NAME
+    )
 
 
 # ---- host map ----
@@ -463,6 +315,7 @@ def _apply_host_map(flow: http.HTTPFlow) -> None:
         return
 
     _remember_log_identity(flow)
+    original_destination = _request_destination(flow.request)
     old_url = flow.request.pretty_url
     had_authority = bool(flow.request.authority)
     # Keep the logical hostname here: mitmproxy 12 derives the new connection's
@@ -477,6 +330,10 @@ def _apply_host_map(flow: http.HTTPFlow) -> None:
     if had_authority:
         flow.request.authority = authority
     flow.metadata["host_map_sni"] = logical_host
+    flow.metadata[META_HOST_DESTINATION] = {
+        "original": original_destination,
+        "mapped": _request_destination(flow.request),
+    }
     note = f"host-map {src} → {logical_host} (connect {connection_host})"
 
     prev = flow.comment or ""
@@ -498,12 +355,31 @@ def server_connect(data) -> None:
     destination = get_host_map().connection_host(logical_host)
     if destination == logical_host:
         return
+    original_address = server.address
     server.address = (destination, port)
+    _SERVER_ADDRESSES[server] = (original_address, server.address)
     server.sni = logical_host
     ctx.log.info(
         f"[host-map] connect {logical_host} → {destination}:{port} "
         f"(Host/SNI {logical_host})"
     )
+
+
+def _restore_server_address(server) -> None:
+    addresses = _SERVER_ADDRESSES.pop(server, None)
+    if addresses is not None and server.address == addresses[1]:
+        # mitmproxy 12 prohibits retargeting an open socket via Server.address.
+        # Here dialing has already finished: peername retains the actual IP,
+        # and only the original logical pool key is restored. No socket changes.
+        object.__setattr__(server, "address", addresses[0])
+
+
+def server_connected(data) -> None:
+    _restore_server_address(data.server)
+
+
+def server_connect_error(data) -> None:
+    _restore_server_address(data.server)
 
 
 # ---- generic decode ----
@@ -645,7 +521,8 @@ def _json_field(text: str, field: str) -> str | None:
 
 
 def _extract_value(
-    flow: http.HTTPFlow, extract: dict[str, Any], *, side: str
+    flow: http.HTTPFlow, extract: dict[str, Any], *, side: str,
+    max_input_bytes: int = DEFAULT_MAX_INPUT_BYTES,
 ) -> str | None:
     if not isinstance(extract, dict):
         return None
@@ -659,11 +536,7 @@ def _extract_value(
     if source == "form":
         if not field:
             return None
-        if side == "request":
-            form = flow.request.urlencoded_form
-            if form is not None and field in form:
-                return form[field]
-        text = msg.get_text(strict=False) or ""
+        text = _message_text(msg, max_bytes=max_input_bytes) or ""
         qs = urllib.parse.parse_qs(text, keep_blank_values=True)
         values = qs.get(field) or []
         return values[0] if values else None
@@ -683,11 +556,11 @@ def _extract_value(
         return msg.headers.get(header)
 
     if source == "json":
-        text = msg.get_text(strict=False) or ""
+        text = _message_text(msg, max_bytes=max_input_bytes) or ""
         return _json_field(text, field)
 
     if source == "body":
-        text = msg.get_text(strict=False)
+        text = _message_text(msg, max_bytes=max_input_bytes)
         return text if text else None
 
     ctx.log.warn(f"[decode] unknown extract.from={source!r}")
@@ -1137,10 +1010,8 @@ def load(_loader) -> None:
 
 def configure(_updated) -> None:
     """Surface invalid selected configs as startup errors before accepting traffic."""
-    if (os.environ.get(_HOST_MAP_FILE_ENV) or "").strip():
-        get_host_map()
-    if (os.environ.get(_DECODE_RULES_FILE_ENV) or "").strip():
-        get_decode_rules()
+    get_host_map()
+    get_decode_rules()
     get_response_rewriter()
 
 
@@ -1194,6 +1065,51 @@ def _safe_host_filename(host: str) -> str:
     if not text or not re.search(r"[a-z0-9]", text):
         text = "unknown"
     return text[:180]
+
+
+def _request_destination(request: http.Request) -> dict[str, Any]:
+    return {
+        "host": request.host, "port": request.port, "scheme": request.scheme,
+        "authority": request.authority, "host_header": request.headers.get("Host"),
+        "pretty_host": request.pretty_host,
+    }
+
+
+def _begin_request(flow: http.HTTPFlow) -> None:
+    previous = flow.metadata.pop(META_HOST_DESTINATION, None)
+    mapped = previous.get("mapped", {}) if isinstance(previous, dict) else {}
+    same_host = (
+        mapped.get("host") == flow.request.host
+        and mapped.get("pretty_host", mapped.get("host")) == flow.request.pretty_host
+    )
+    if same_host:
+        # A replay retains the prior rewritten destination. Restore only that
+        # destination; preserve edits to the path, method, headers and body.
+        original = previous["original"]
+        changed_endpoint = (
+            flow.request.port != mapped["port"] or flow.request.scheme != mapped["scheme"]
+        )
+        flow.request.host = original["host"]
+        authority = http_url.hostport(
+            flow.request.scheme,
+            f'[{original["pretty_host"]}]' if ":" in original["pretty_host"] else original["pretty_host"],
+            flow.request.port,
+        )
+        if original["host_header"] is None:
+            flow.request.headers.pop("Host", None)
+        else:
+            flow.request.headers["Host"] = authority if changed_endpoint else original["host_header"]
+        flow.request.authority = (
+            authority if changed_endpoint and original["authority"] else original["authority"]
+        )
+    for key in (
+        META_PRETTY, META_RAW, META_RULE, META_REQ_REPLACE,
+        META_RESP_PRETTY, META_RESP_RAW, META_RESP_RULE, META_RESP_REPLACE,
+        "xl_stat_response_rule", "host_map_sni",
+    ):
+        flow.metadata.pop(key, None)
+    flow.metadata[META_LOG_HOST] = flow.request.pretty_host or flow.request.host or "unknown"
+    flow.metadata[META_LOG_URL] = flow.request.pretty_url or ""
 
 
 def _remember_log_identity(flow: http.HTTPFlow) -> None:
@@ -1272,17 +1188,123 @@ def _is_probably_binary(content_type: str, raw: bytes) -> bool:
     return b"\x00" in sample
 
 
-def _message_bytes(msg) -> bytes | None:
+def _decode_http_encoding(data: bytes, coding: str, limit: int) -> bytes:
+    """Decode HTTP content with a hard output cap, never using Message.content."""
+    if coding in {"", "identity"}:
+        if len(data) > limit:
+            raise ValueError(f"HTTP body exceeds limit ({limit} bytes)")
+        return data
+    try:
+        if coding in {"gzip", "x-gzip"}:
+            return _gzip_decompress_limited(data, limit)
+        if coding == "deflate":
+            try:
+                return _zlib_decompress_limited(data, zlib.MAX_WBITS, limit)
+            except zlib.error:
+                # Some HTTP servers send raw DEFLATE without the zlib wrapper.
+                return _zlib_decompress_limited(data, -zlib.MAX_WBITS, limit)
+        if coding == "br":
+            import brotli
+
+            decoder = brotli.Decompressor()
+            if not hasattr(decoder, "can_accept_more_data"):
+                raise ValueError("bounded Brotli decoding requires brotli 1.2+")
+            result = bytearray()
+            # Older Brotli APIs may expand all input in one process() call.
+            # The output_buffer_limit API permits bounded reads with a small
+            # native-buffer overshoot, checked before accumulating its output.
+            for offset in range(0, len(data), 16384):
+                chunk = data[offset:offset + 16384]
+                while True:
+                    part = decoder.process(chunk, output_buffer_limit=limit + 1 - len(result))
+                    if len(result) + len(part) > limit:
+                        raise ValueError(f"Brotli output exceeds limit ({limit} bytes)")
+                    result.extend(part)
+                    if decoder.can_accept_more_data():
+                        break
+                    if not part:
+                        raise ValueError("Brotli HTTP decoder made no progress")
+                    chunk = b""
+            if not decoder.is_finished():
+                raise ValueError("incomplete Brotli HTTP body")
+            return bytes(result)
+        if coding == "zstd":
+            import zstandard
+
+            # Both passes must inspect the same immutable compressed bytes.
+            data = bytes(data)
+            # Bound the decoder's history window as well as returned bytes.
+            window_limit = max(DEFAULT_MAX_OUTPUT_BYTES, limit)
+            if zstandard.get_frame_parameters(data).window_size > window_limit:
+                raise ValueError(f"Zstandard window exceeds limit ({window_limit} bytes)")
+            # zstandard 0.25 passes this value to ZSTD_DCtx_setMaxWindowSize
+            # in bytes (despite its Python docstring claiming kibibytes).
+            decoder = zstandard.ZstdDecompressor(
+                max_window_size=window_limit,
+            )
+            with decoder.stream_reader(io.BytesIO(data), read_across_frames=True) as reader:
+                result = reader.read(limit + 1)
+            if len(result) > limit:
+                raise ValueError(f"Zstandard output exceeds limit ({limit} bytes)")
+            # stream_reader accepts an unfinished final frame. Only after its
+            # bounded pass has consumed all input and proved output <= limit,
+            # check frame boundaries with the incremental API. That API has no
+            # output cap, but the same immutable input and window settings can
+            # only reproduce the already-bounded output. Discard each chunk;
+            # do not retain a second copy of the entire decoded body.
+            frame = None
+            verified_size = 0
+            for offset in range(0, len(data), 16384):
+                pending = data[offset:offset + 16384]
+                while pending:
+                    if frame is None:
+                        frame = decoder.decompressobj(write_size=16384)
+                    verified_size += len(frame.decompress(pending))
+                    if verified_size > len(result):
+                        raise ValueError("inconsistent Zstandard output size")
+                    if frame.eof:
+                        pending = frame.unused_data
+                        frame = None
+                    else:
+                        pending = b""
+            if frame is not None:
+                raise ValueError("incomplete Zstandard HTTP body")
+            if verified_size != len(result):
+                raise ValueError("inconsistent Zstandard output size")
+            return result
+    except (ValueError, ImportError):
+        raise
+    except Exception as exc:
+        raise ValueError(f"invalid {coding} HTTP body ({type(exc).__name__})") from exc
+    raise ValueError(f"unsupported HTTP Content-Encoding: {coding!r}")
+
+
+def _message_bytes(msg, *, max_bytes: int = DEFAULT_TRAFFIC_BODY_BYTES) -> bytes | None:
     if msg is None:
         return None
-    try:
-        data = msg.get_content(strict=False)
-        if data is not None:
-            return data
-    except Exception:  # noqa: BLE001
-        pass
     raw = getattr(msg, "raw_content", None)
-    return raw if isinstance(raw, (bytes, bytearray)) else None
+    if not isinstance(raw, (bytes, bytearray)):
+        return None
+    codings = [part.strip().lower() for part in msg.headers.get("content-encoding", "").split(",")]
+    if len(codings) > 8:
+        raise ValueError("too many HTTP Content-Encoding layers")
+    result = raw
+    for coding in reversed(codings):
+        result = _decode_http_encoding(result, coding, max(0, max_bytes))
+    return result
+
+
+def _decode_http_text(raw: bytes, content_type: str) -> str:
+    charset = infer_content_encoding(content_type, raw)
+    try:
+        return raw.decode(charset, errors="surrogateescape")
+    except (LookupError, UnicodeError):
+        return raw.decode("utf-8", errors="surrogateescape")
+
+
+def _message_text(msg, *, max_bytes: int) -> str | None:
+    raw = _message_bytes(msg, max_bytes=max_bytes)
+    return None if raw is None else _decode_http_text(raw, _content_type(msg))
 
 
 def _format_http_headers(headers) -> str:
@@ -1307,24 +1329,38 @@ def _format_http_headers(headers) -> str:
 
 
 def _format_http_body(msg, *, max_bytes: int = DEFAULT_TRAFFIC_BODY_BYTES) -> str:
-    raw = _message_bytes(msg)
-    if raw is None:
+    wire = getattr(msg, "raw_content", None)
+    if wire is None:
         return "<no body>"
-    if not raw:
+    if not wire:
         return "<empty body>"
     ctype = _content_type(msg)
+    # Avoid decompressing media or other known binary bodies just to summarize.
+    if any(ctype.lower().startswith(prefix) for prefix in _BINARY_CONTENT_PREFIXES):
+        return f"<binary content-type={ctype or 'unknown'!r} bytes={len(wire)}>"
+    coding = msg.headers.get("content-encoding", "").strip().lower()
+    if coding in {"", "identity"}:
+        total_bytes = len(wire)
+        raw = wire[:max(0, max_bytes)]
+    else:
+        try:
+            raw = _message_bytes(msg, max_bytes=max_bytes)
+        except (ValueError, ImportError) as exc:
+            return f"<body omitted: {exc}; encoded bytes={len(wire)}>"
+        total_bytes = len(raw)
+    if not raw and total_bytes == 0:
+        return "<empty body>"
     if _is_probably_binary(ctype, raw):
-        return f"<binary content-type={ctype or 'unknown'!r} bytes={len(raw)}>"
-    clipped = raw[: max(0, max_bytes)]
-    text = clipped.decode("utf-8", errors="replace")
+        return f"<binary content-type={ctype or 'unknown'!r} bytes={total_bytes}>"
+    text = _decode_http_text(raw, ctype).encode("utf-8", errors="replace").decode("utf-8")
     stripped = text.strip()
     if stripped[:1] in "{[":
         try:
             text = json.dumps(json.loads(stripped), ensure_ascii=False, indent=2)
         except Exception:  # noqa: BLE001
             pass
-    if len(raw) > max_bytes:
-        text += f"\n<truncated, total {len(raw)} bytes>"
+    if total_bytes > max_bytes:
+        text += f"\n<truncated, total {total_bytes} bytes>"
     return text
 
 
@@ -1394,18 +1430,6 @@ def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
         if not _rule_matches(flow, rule, side=side):
             continue
 
-        extract = rule.get("extract") or {}
-        raw = _extract_value(
-            flow, extract if isinstance(extract, dict) else {}, side=side
-        )
-        if raw is None or raw == "":
-            name = str(rule.get("name") or "rule")
-            ctx.log.warn(
-                f"[decode] {name}/{side} matched {flow.request.pretty_url} "
-                f"but extract empty (from={extract!r})"
-            )
-            continue
-
         pipeline = rule.get("pipeline") or []
         if not isinstance(pipeline, list):
             pipeline = []
@@ -1427,7 +1451,19 @@ def _apply_decode_rules(flow: http.HTTPFlow, *, side: str) -> None:
         )
 
         name = str(rule.get("name") or "rule")
+        extract = rule.get("extract") or {}
+        raw = None
         try:
+            raw = _extract_value(
+                flow, extract if isinstance(extract, dict) else {}, side=side,
+                max_input_bytes=max_input_bytes,
+            )
+            if raw is None or raw == "":
+                ctx.log.warn(
+                    f"[decode] {name}/{side} matched {flow.request.pretty_url} "
+                    f"but extract empty (from={extract!r})"
+                )
+                continue
             _ensure_size(raw, max_input_bytes, label="extracted input")
             decoded = _run_pipeline(
                 raw, pipeline, max_output_bytes=max_output_bytes
@@ -1506,6 +1542,7 @@ def _safe_traffic_log(flow: http.HTTPFlow, *, side: str) -> None:
 
 
 def request(flow: http.HTTPFlow) -> None:
+    _begin_request(flow)
     _remember_log_identity(flow)
     _safe_traffic_log(flow, side="request")
     _apply_host_map(flow)

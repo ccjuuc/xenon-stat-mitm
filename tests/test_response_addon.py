@@ -19,19 +19,20 @@ class ResponseAddonTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        self.path = self.root / "Browser_test_response_rules.json"
+        self.path = self.root / "Browser_test_config.json"
         self.stack.enter_context(mock.patch.dict(os.environ, {
             addon._RESPONSE_RULES_FILE_ENV: str(self.path),
         }))
         self.stack.enter_context(mock.patch.object(addon, "_RESPONSE_REWRITER", None))
         self.stack.enter_context(mock.patch.object(addon, "_exe_dir", return_value=self.root))
+        self.stack.enter_context(mock.patch.object(addon, "LOG", self.root / "decoded.log"))
         self.stack.enter_context(mock.patch.object(addon.ctx, "log", create=True))
 
     def write(self, path, status):
-        path.write_text(json.dumps({"rules": [{
+        path.write_text(json.dumps({"response_rules": {"rules": [{
             "name": "selected", "match": {"path_exact": "/collect"},
             "response": {"status_code": status, "json": {"changed": True}},
-        }]}), encoding="utf-8")
+        }]}}), encoding="utf-8")
 
     def test_response_hook_logs_and_decodes_rewritten_message(self):
         self.write(self.path, 201)
@@ -53,7 +54,7 @@ class ResponseAddonTest(unittest.TestCase):
         self.assertEqual(flow.response.get_state(), original)
 
     def test_missing_selected_config_never_uses_shared_rules(self):
-        self.write(self.root / "response_rules.json", 502)
+        self.write(self.root / "config.json", 502)
         with self.assertRaises(exceptions.OptionsError):
             addon.get_response_rewriter()
         self.assertIsNone(addon._RESPONSE_REWRITER)
@@ -64,15 +65,16 @@ class ResponseAddonTest(unittest.TestCase):
             with self.assertRaises(exceptions.OptionsError):
                 addon.configure(set())
 
-    def test_missing_unpinned_config_leaves_addon_usable(self):
+    def test_missing_unpinned_config_fails_clearly(self):
         os.environ.pop(addon._RESPONSE_RULES_FILE_ENV)
-        self.assertIsNone(addon.get_response_rewriter())
+        with self.assertRaisesRegex(exceptions.OptionsError, "cannot load selected response config"):
+            addon.get_response_rewriter()
 
     def test_deleted_selected_file_keeps_pinned_instance_and_rules(self):
         self.write(self.path, 201)
         selected = addon.get_response_rewriter()
         self.path.unlink()
-        self.write(self.root / "response_rules.json", 502)
+        self.write(self.root / "config.json", 502)
         self.assertIs(addon.get_response_rewriter(), selected)
         flow = make_flow()
         self.assertEqual(selected.apply(flow), "selected")

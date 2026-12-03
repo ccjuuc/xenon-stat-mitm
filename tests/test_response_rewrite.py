@@ -41,12 +41,12 @@ class ResponseRewriteTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.path = Path(self.temp.name) / "response_rules.json"
+        self.path = Path(self.temp.name) / "Browser_config.json"
         self.warnings: list[str] = []
         self.stamp = 1_700_000_000_000_000_000
 
     def write(self, rules: list[dict]) -> None:
-        self.path.write_text(json.dumps({"rules": rules}), encoding="utf-8")
+        self.path.write_text(json.dumps({"response_rules": {"rules": rules}}), encoding="utf-8")
         self.stamp += 1_000_000
         os.utime(self.path, ns=(self.stamp, self.stamp))
 
@@ -100,7 +100,7 @@ class ResponseRewriteTest(unittest.TestCase):
     def test_gzip_binary_replacement_cleans_old_entity_headers(self) -> None:
         engine = self.rewriter([rule({
             "body": "新正文",
-            "headers": {"Content-Length": "999", "Content-Encoding": "gzip"},
+            "headers": {"Content-Length": "999"},
         })])
         flow = make_flow(body=b"\xff\x00\x80")
         flow.response.encode("gzip")
@@ -116,6 +116,103 @@ class ResponseRewriteTest(unittest.TestCase):
         for header in ("Content-Encoding", "Transfer-Encoding", "Trailer", "ETag", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest"):
             self.assertNotIn(header, flow.response.headers)
         self.assertIsNone(flow.response.trailers)
+
+    def test_content_encoding_edits_are_rejected_before_touching_a_response(self) -> None:
+        for name in ("Content-Encoding", "content-encoding", "CONTENT-ENCODING"):
+            for value in ("gzip", "identity", None):
+                for replacement in ({}, {"body": "replacement"}):
+                    with self.subTest(name=name, value=value, replacement=replacement):
+                        self.write([rule({**replacement, "headers": {name: value}})])
+                        with self.assertRaisesRegex(ValueError, "cannot modify Content-Encoding"):
+                            ResponseRewriter(self.path, self.warnings.append)
+
+    def test_invalid_encoding_reload_retains_last_valid_rules_and_wire_body(self) -> None:
+        engine = self.rewriter([rule({"headers": {"X-Test": "valid"}})])
+        for value in ("gzip", None):
+            self.write([rule({"headers": {"Content-Encoding": value}})])
+            flow = make_flow(body=b"original compressed content")
+            flow.response.encode("gzip")
+            original_body = flow.response.raw_content
+            self.assertEqual(engine.apply(flow), "example")
+            self.assertEqual(flow.response.headers["X-Test"], "valid")
+            self.assertEqual(flow.response.headers["Content-Encoding"], "gzip")
+            self.assertEqual(flow.response.raw_content, original_body)
+            self.assertEqual(flow.response.content, b"original compressed content")
+        self.assertEqual(len(self.warnings), 2)
+
+    def test_range_body_replacement_becomes_complete_response_and_reverts(self) -> None:
+        engine = self.rewriter([rule({"json": {"ok": True}})])
+        flow = make_flow(status=206, body=b"0123456789")
+        flow.response.headers["Content-Range"] = "bytes 0-9/1000"
+        flow.response.headers["Accept-Ranges"] = "bytes"
+        flow.response.headers["ETag"] = '"partial"'
+        original = flow.response.get_state()
+        self.assertEqual(engine.apply(flow), "example")
+        self.assertEqual(flow.response.status_code, 200)
+        self.assertEqual(flow.response.reason, "OK")
+        self.assertEqual(flow.response.raw_content, b'{"ok":true}')
+        self.assertEqual(flow.response.headers["Content-Length"], "11")
+        for header in ("Content-Range", "Accept-Ranges", "ETag"):
+            self.assertNotIn(header, flow.response.headers)
+        self.assertEqual(http1.expected_http_body_size(flow.request, flow.response), 11)
+        self.assertEqual(http1.assemble_response(flow.response).split(b"\r\n\r\n", 1)[1], b'{"ok":true}')
+        flow.revert()
+        self.assertEqual(flow.response.get_state(), original)
+
+    def test_range_replacement_preserves_explicit_nonpartial_status(self) -> None:
+        for status in (201, 400, 416, 503):
+            with self.subTest(status=status):
+                engine = self.rewriter([rule({"status_code": status, "body": "replacement"})])
+                flow = make_flow(status=206, body=b"0123456789")
+                flow.response.headers["Content-Range"] = "bytes 0-9/1000"
+                flow.response.headers["Accept-Ranges"] = "bytes"
+                self.assertEqual(engine.apply(flow), "example")
+                self.assertEqual(flow.response.status_code, status)
+                self.assertEqual(flow.response.content, b"replacement")
+                self.assertNotIn("Content-Range", flow.response.headers)
+                self.assertNotIn("Accept-Ranges", flow.response.headers)
+
+    def test_partial_status_cannot_be_combined_with_complete_replacement(self) -> None:
+        for replacement in ({"body": ""}, {"json": []}):
+            self.write([rule({"status_code": 206, **replacement})])
+            with self.assertRaisesRegex(ValueError, "cannot combine status_code 206"):
+                load_rules_file(self.path)
+
+    def test_unrelated_header_change_preserves_valid_partial_response(self) -> None:
+        for action in ({"headers": {"X-Test": "yes"}}, {"status_code": 206}):
+            with self.subTest(action=action):
+                engine = self.rewriter([rule(action)])
+                flow = make_flow(status=206, body=b"0123456789")
+                flow.response.headers["Content-Range"] = "bytes 0-9/1000"
+                flow.response.headers["Accept-Ranges"] = "bytes"
+                self.assertEqual(engine.apply(flow), "example")
+                self.assertEqual(flow.response.status_code, 206)
+                self.assertEqual(flow.response.headers["Content-Range"], "bytes 0-9/1000")
+                self.assertEqual(flow.response.headers["Accept-Ranges"], "bytes")
+                self.assertEqual(flow.response.raw_content, b"0123456789")
+                self.assertEqual(http1.expected_http_body_size(flow.request, flow.response), 10)
+
+    def test_leaving_partial_status_removes_stale_range_headers(self) -> None:
+        engine = self.rewriter([rule({"status_code": 400})])
+        flow = make_flow(status=206, body=b"0123456789")
+        flow.response.headers["Content-Range"] = "bytes 0-9/1000"
+        flow.response.headers["Accept-Ranges"] = "bytes"
+        engine.apply(flow)
+        self.assertEqual(flow.response.raw_content, b"0123456789")
+        self.assertNotIn("Content-Range", flow.response.headers)
+        self.assertNotIn("Accept-Ranges", flow.response.headers)
+
+    def test_multipart_range_replacement_drops_old_boundary_and_head_body(self) -> None:
+        for method in ("GET", "HEAD"):
+            with self.subTest(method=method):
+                engine = self.rewriter([rule({"body": "replacement"})])
+                flow = make_flow(method=method, status=206, body=b"--old-boundary\r\n...")
+                flow.response.headers["Content-Type"] = "multipart/byteranges; boundary=old-boundary"
+                engine.apply(flow)
+                self.assertEqual(flow.response.status_code, 200)
+                self.assertEqual(flow.response.headers["Content-Type"], "text/plain; charset=utf-8")
+                self.assertEqual(flow.response.headers["Content-Length"], "11")
+                self.assertEqual(flow.response.content, b"replacement" if method == "GET" else b"")
 
     def test_body_updates_charset_but_preserves_media_type(self) -> None:
         engine = self.rewriter([rule({"body": "新正文"})])
@@ -345,12 +442,14 @@ class ResponseRewriteTest(unittest.TestCase):
         self.assertEqual(flow.response.content, b"new")
 
     def test_missing_selected_file_retains_rules_and_never_uses_sibling(self) -> None:
-        selected = self.path.with_name("Browser_test_response_rules.json")
+        selected = self.path.with_name("Browser_test_config.json")
         self.path = selected
         engine = self.rewriter([rule({"body": "selected"})])
         original_bytes = selected.read_bytes()
         original_stat = selected.stat()
-        selected.with_name("response_rules.json").write_text(json.dumps({"rules": [rule({"body": "wrong environment"})]}), encoding="utf-8")
+        selected.with_name("config.json").write_text(json.dumps({"response_rules": {
+            "rules": [rule({"body": "wrong environment"})],
+        }}), encoding="utf-8")
         selected.unlink()
         for _ in range(2):
             flow = make_flow()
@@ -374,13 +473,13 @@ class ResponseRewriteTest(unittest.TestCase):
         self.assertEqual(engine.rules[0]["response"]["body"], "new")
 
     def test_jsonc_preserves_body_comment_markers_and_comma_braces(self) -> None:
-        self.path.write_text('''{
+        self.path.write_text('''{"response_rules": {
           // human comment
           "rules": [{
             "match": {"path_exact": "/foo",},
             "response": {"body": "https://x/* literal */,} ,]",},
           },], /* comment */
-        }''', encoding="utf-8-sig")
+        }}''', encoding="utf-8-sig")
         engine = ResponseRewriter(self.path, self.warnings.append)
         flow = make_flow()
         self.assertEqual(engine.apply(flow), "rule-1")
@@ -426,9 +525,19 @@ class ResponseRewriteTest(unittest.TestCase):
                      '{"rules":[],"rules":[]}', '{"rules":[]} /* open',
                      '{"rules":[{"match":{"method":"GET"},"response":{"json":1e1000}}]}'):
             with self.subTest(text=text):
-                self.path.write_text(text, encoding="utf-8")
+                self.path.write_text('{"response_rules":' + text + '}', encoding="utf-8")
                 with self.assertRaises(ValueError):
                     load_rules_file(self.path)
+
+    def test_split_files_and_split_documents_are_rejected(self) -> None:
+        for name in ("response_rules.json", "Browser_test_response_rules.json"):
+            path = self.path.with_name(name)
+            path.write_text(json.dumps({"rules": [rule()]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_rules_file(path)
+        self.path.write_text(json.dumps({"rules": [rule()]}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_rules_file(self.path)
 
 
 if __name__ == "__main__":

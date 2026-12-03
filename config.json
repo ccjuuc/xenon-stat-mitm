@@ -1,0 +1,256 @@
+{
+  // 一份文件独立控制一个环境；缺少的分组为空，不从其他文件补充。
+  // host_map / env_map / browser_args 修改后重启；decode_rules / response_rules 保存后热更新。
+  "version": 1,
+  "host_map": {
+    "hosts": {},
+    "host_rewrite": {}
+  },
+  "env_map": {
+    "_XL_STAT_5128fec1-a854-489a-9c56-9e022f487759_": "1",
+    "_XL_STAT_Proxy_Host": "{host}",
+    "_XL_STAT_Proxy_Port": "{port}"
+  },
+  "browser_args": {
+    // 仅配置传给目标 EXE 的命令行参数，每个字符串是一个 argv 项。
+    // 推荐 "--key=value"；拆分写法为 "--key", "value"。
+    // --exe、--exe-index 等 xl_stat_mitm 自身的选项应写在启动命令中。
+    // 命令行中的同名参数优先；修改本文件后需重新启动目标浏览器。
+    "args": []
+  },
+  "decode_rules": {
+    "rules": [
+      {
+        "name": "xl-stat-data-list",
+        "enabled": true,
+        "on": "request",
+        "match": {
+          "host_exact": ["rcv-x.xunlei.com"],
+          "method": ["POST"]
+        },
+        "extract": {
+          "from": "form",
+          "field": "data_list"
+        },
+        "pipeline": ["urldecode", "base64", "gzip", "json"],
+        "output": {
+          "log": true,
+          "show_decoded": true
+        },
+        "limits": {
+          "max_input_bytes": 2097152,
+          "max_output_bytes": 8388608,
+          "log_rotate_bytes": 52428800,
+          "log_backups": 3
+        }
+      },
+      {
+        "name": "example-aes-cbc-request",
+        "enabled": false,
+        "on": "request",
+        "match": {
+          "host_contains": ["example.com", "api.example.com"],
+          "path_regex": ["^/api/v1/.*", "^/upload$"],
+          "method": ["POST", "PUT"]
+        },
+        "extract": {
+          "from": "body"
+        },
+        "pipeline": [
+          "base64",
+          {
+            "op": "aes",
+            "mode": "cbc",
+            "key": "hex:00112233445566778899aabbccddeeff",
+            "iv": "hex:0102030405060708090a0b0c0d0e0f10",
+            "padding": "pkcs7"
+          },
+          "utf8",
+          "json"
+        ],
+        "output": {
+          "log": true,
+          "show_decoded": true
+        }
+      },
+      {
+        "name": "example-response-body",
+        "enabled": false,
+        "on": "response",
+        "match": {
+          "host_contains": ["api.example.com"],
+          "path_regex": ["^/config(/.*)?$"],
+          "status": [200]
+        },
+        "extract": {
+          "from": "json",
+          "field": "data.cipher"
+        },
+        "pipeline": [
+          "base64",
+          {
+            "op": "aes",
+            "mode": "cbc",
+            "key": "hex:00112233445566778899aabbccddeeff",
+            "iv": "hex:0102030405060708090a0b0c0d0e0f10"
+          },
+          "utf8",
+          "json"
+        ],
+        "output": {
+          "log": true,
+          "show_decoded": true
+        }
+      }
+    ]
+  },
+  "response_rules": {
+    // 使用说明：
+    // 1. 所有示例默认关闭。将需要的规则 enabled 改为 true，并修改匹配条件/返回内容。
+    // 2. 保存当前加载的文件后，后续响应自动使用新规则；关闭全部可将 response_rules 设为 {"rules": []}。
+    // 3. 从上到下，第一条启用且匹配的规则生效；不同规则不会叠加。
+    // 4. path_exact 忽略查询参数：/api?a=1 匹配 /api，但 /api/user 不匹配。
+    // 5. 未设置 host_exact 时匹配所有域名；可在 match 中加 "host_exact": "你的域名"。
+    // 6. json/body 都是替换整个正文，不是合并字段；不设置的状态码/正文保持原样。
+    // 7. 请求仍会发往服务器，这些规则修改服务器返回的响应。
+    "rules": [
+      {
+        // /api 的状态码改为 400，正文不变；不限制请求方法。
+        "name": "01-api-status-400",
+        "enabled": false,
+        "match": {
+          "path_exact": "/api"
+        },
+        "response": {
+          "status_code": 400
+        }
+      },
+      {
+        // /token 的正文替换为以下完整 JSON；状态码不变。
+        // token 均为示例占位值，请替换成测试所需内容。
+        "name": "02-token-json",
+        "enabled": false,
+        "match": {
+          "path_exact": "/token"
+        },
+        "response": {
+          "json": {
+            "access_token": "test-access-token",
+            "refresh_token": "test-refresh-token",
+            "token_type": "Bearer",
+            "expires_in": 3600
+          }
+        }
+      },
+      {
+        // 同时修改状态码和 JSON 正文：模拟登录过期。
+        "name": "03-error-status-and-json",
+        "enabled": false,
+        "match": {
+          "path_exact": "/api/error"
+        },
+        "response": {
+          "status_code": 401,
+          "json": {
+            "code": "UNAUTHORIZED",
+            "message": "测试：登录已过期"
+          },
+          "headers": {
+            "Cache-Control": "no-store"
+          }
+        }
+      },
+      {
+        // 返回普通 UTF-8 文本；body 与 json 不能同时设置。
+        "name": "04-plain-text",
+        "enabled": false,
+        "match": {
+          "path_exact": "/health"
+        },
+        "response": {
+          "body": "OK",
+          "headers": {
+            "Content-Type": "text/plain; charset=utf-8"
+          }
+        }
+      },
+      {
+        // 模拟空列表：整个响应为 []。若接口需要包装对象，请填写完整对象。
+        "name": "05-empty-json-list",
+        "enabled": false,
+        "match": {
+          "path_exact": "/api/list"
+        },
+        "response": {
+          "json": []
+        }
+      },
+      {
+        // 仅修改响应头：字符串表示设置，null 表示删除；正文/状态码不变。
+        "name": "06-response-headers",
+        "enabled": false,
+        "match": {
+          "path_exact": "/api/cache"
+        },
+        "response": {
+          "headers": {
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+            "X-Mock": "true",
+            "ETag": null,
+            "Last-Modified": null
+          }
+        }
+      },
+      {
+        // 组合条件：限定原始域名、GET/POST、数字 ID 路径、原状态码 500/502/503。
+        // 各字段必须同时满足，数组内任意一个匹配即可；域名和方法不区分大小写。
+        // path_regex 包含查询参数，JSON 中的 \\? 表示正则中的字面问号。
+        "name": "07-match-host-method-path-and-status",
+        "enabled": false,
+        "match": {
+          "host_exact": "api.example.com",
+          "path_regex": "^/api/items/[0-9]+(?:\\?|$)",
+          "method": ["GET", "POST"],
+          "status_code": [500, 502, 503]
+        },
+        "response": {
+          "status_code": 200,
+          "json": {
+            "code": 0,
+            "data": {
+              "id": 123,
+              "name": "测试数据"
+            }
+          }
+        }
+      },
+      {
+        // 模拟 204 无内容响应：工具自动清空正文，不要再添加 json/body。
+        "name": "08-no-content-204",
+        "enabled": false,
+        "match": {
+          "path_exact": "/api/empty"
+        },
+        "response": {
+          "status_code": 204
+        }
+      },
+      {
+        // 模拟重定向：先将 Location 改成你需要的目标地址。
+        "name": "09-redirect-302",
+        "enabled": false,
+        "match": {
+          "path_exact": "/old-path"
+        },
+        "response": {
+          "status_code": 302,
+          "body": "",
+          "headers": {
+            "Location": "https://example.com/new-path"
+          }
+        }
+      }
+    ]
+  }
+}

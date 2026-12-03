@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 import tempfile
 import unittest
 import urllib.parse
@@ -12,7 +13,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 from argon2 import PasswordHasher
-from mitmproxy import ctx
+from mitmproxy import ctx, options, optmanager
+from mitmproxy.tools.dump import DumpMaster
+from mitmproxy.tools.web.master import WebMaster
 from mitmproxy.tools.web.webaddons import WebAddon, WebAuth
 
 import xl_stat_mitm as tool
@@ -23,23 +26,14 @@ class WebAuthenticationTest(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(mock.patch.object(tool, "_resource_dir", return_value=self.root / "bundled"))
         self.browser = self.root / "XunleiBrowser.exe"
         self.browser.touch()
         self.addon = self.root / "decode_xl_stat_mitm.py"
         self.addon.touch()
-        for prefix, name, value in (
-            ("HOST_MAP", "host_map.json", {}),
-            ("ENV_MAP", "env_map.json", {"TEST_PROXY_PORT": "{port}"}),
-            ("DECODE_RULES", "decode_rules.json", {"rules": []}),
-            ("RESPONSE_RULES", "response_rules.json", {"rules": []}),
-            ("BROWSER_ARGS", "browser_args.json", {}),
-        ):
-            path = self.root / name
-            path.write_text(json.dumps(value), encoding="utf-8")
-            self.stack.enter_context(mock.patch.object(tool, prefix + "_USER", path))
-            self.stack.enter_context(mock.patch.object(
-                tool, prefix + "_BUNDLED", self.root / "bundled" / name,
-            ))
+        (self.root / "config.json").write_text(json.dumps({
+            "env_map": {"TEST_PROXY_PORT": "{port}"},
+        }), encoding="utf-8")
         for name, value in (
             ("HERE", self.root),
             ("ADDON", self.addon),
@@ -122,17 +116,16 @@ class WebAuthenticationTest(unittest.TestCase):
         os.environ[tool.ENV_WEB_TOKEN] = token
         captured = {}
 
-        def run_mitmweb() -> None:
+        def run_mitmweb(_master, _parser, _arguments, *, extra) -> None:
             captured["argv"] = list(tool.sys.argv)
             captured["env"] = os.environ.copy()
+            captured["options"] = extra(SimpleNamespace(filter_args=[]))
 
-        with mock.patch("mitmproxy.tools.main.mitmweb", side_effect=run_mitmweb) as run:
+        with mock.patch("mitmproxy.tools.main.run", side_effect=run_mitmweb) as run:
             tool._run_mitmweb_fg(8866, 8181)
-            run.assert_called_once_with()
+            run.assert_called_once()
         argv = captured["argv"]
-        password_args = [item for item in argv if item.startswith("web_password=")]
-        self.assertEqual(len(password_args), 1)
-        password_hash = password_args[0].split("=", 1)[1]
+        password_hash = captured["options"]["web_password"]
         self.assertTrue(password_hash.startswith("$argon2"))
         self.assertTrue(PasswordHasher().verify(password_hash, token))
         auth = self.native_auth(password_hash)
@@ -141,16 +134,18 @@ class WebAuthenticationTest(unittest.TestCase):
         self.assertNotIn(token, " ".join(argv))
         self.assertNotIn(tool.ENV_WEB_TOKEN, captured["env"])
         self.assertNotIn(tool.ENV_WEB_TOKEN, os.environ)
-        self.assertIn("web_open_browser=false", argv)
+        self.assertFalse(captured["options"]["web_open_browser"])
 
     def test_foreground_without_parent_token_preserves_native_random_auth(self) -> None:
         tokens = []
         for _ in range(2):
-            with mock.patch("mitmproxy.tools.main.mitmweb") as run:
+            with mock.patch("mitmproxy.tools.main.run") as run:
                 tool._run_mitmweb_fg(8866, 8181)
-                run.assert_called_once_with()
+                run.assert_called_once()
             self.assertFalse(any(arg.startswith("web_password=") for arg in tool.sys.argv))
-            auth = self.native_auth()
+            controlled = run.call_args.kwargs["extra"](SimpleNamespace(filter_args=[]))
+            self.assertEqual(controlled["web_password"], "")
+            auth = self.native_auth(controlled["web_password"])
             token = self.token_from_url(auth.web_url)
             tokens.append(token)
             self.assertTrue(auth.is_valid_password(token))
@@ -164,12 +159,14 @@ class WebAuthenticationTest(unittest.TestCase):
                 argv = ["web", "--web-port=8181"]
                 if should_open:
                     argv.append("--open-browser")
-                with mock.patch("mitmproxy.tools.main.mitmweb") as run:
+                with mock.patch("mitmproxy.tools.main.run") as run:
                     tool.main(argv)
-                    run.assert_called_once_with()
+                    run.assert_called_once()
                 self.assertNotIn(tool.ENV_WEB_TOKEN, os.environ)
                 self.assertFalse(any(arg.startswith("web_password=") for arg in tool.sys.argv))
-                self.assertIn(f"web_open_browser={str(should_open).lower()}", tool.sys.argv)
+                controlled = run.call_args.kwargs["extra"](SimpleNamespace(filter_args=[]))
+                self.assertEqual(controlled["web_open_browser"], should_open)
+                self.assertEqual(controlled["web_password"], "")
                 self.open_ui.assert_not_called()
 
                 auth = self.native_auth(open_browser=should_open)
@@ -188,6 +185,84 @@ class WebAuthenticationTest(unittest.TestCase):
                         ))
                     else:
                         native_open.assert_not_called()
+
+    def run_with_native_yaml(self, *, web: bool, parent_token: str = "") -> dict:
+        """Use native parsing/config loading, stopping before any server starts."""
+        confdir = self.root / "native-mitmproxy"
+        confdir.mkdir(exist_ok=True)
+        unrelated_script = self.root / "unrelated_addon.py"
+        unrelated_script.touch()
+        yaml = (
+            "listen_host: 0.0.0.0\nlisten_port: 9998\n"
+            "ssl_insecure: false\nconnection_strategy: eager\n"
+            f"scripts: [{json.dumps(str(unrelated_script))}]\n"
+        )
+        if web:
+            yaml += (
+                "web_host: 0.0.0.0\nweb_port: 9999\n"
+                "web_password: old-global-password\nweb_open_browser: true\n"
+            )
+        config = confdir / "config.yaml"
+        config.write_text(yaml, encoding="utf-8")
+        captured = {}
+        native_options = options.Options
+
+        def options_in_existing_confdir():
+            opts = native_options()
+            opts.update(confdir=str(confdir))
+            return opts
+
+        async def inspect_instead_of_starting(master):
+            keys = (
+                "listen_host", "listen_port", "scripts", "ssl_insecure",
+                "connection_strategy", "confdir",
+            )
+            if web:
+                keys += ("web_host", "web_port", "web_password", "web_open_browser")
+                auth = master.addons.get("webauth")
+                captured["accepts_parent_token"] = auth.is_valid_password(parent_token)
+                captured["accepts_old_password"] = auth.is_valid_password("old-global-password")
+                captured["web_url"] = auth.web_url
+            captured.update({key: getattr(master.options, key) for key in keys})
+            await master.done()
+
+        master_class = WebMaster if web else DumpMaster
+        with mock.patch("mitmproxy.tools.main.options.Options", side_effect=options_in_existing_confdir), mock.patch.object(
+            master_class, "run", inspect_instead_of_starting,
+        ), mock.patch.object(optmanager, "load_paths", wraps=optmanager.load_paths) as load, mock.patch.object(signal, "signal"):
+            if web:
+                os.environ[tool.ENV_WEB_TOKEN] = parent_token
+                tool._run_mitmweb_fg(8866, 8181, host="127.0.0.2")
+            else:
+                tool.cmd_dump(SimpleNamespace(host="127.0.0.2", port=8866))
+        self.assertEqual(load.call_args.args[1:], (str(config), str(confdir / "config.yml")))
+        self.assertEqual(config.read_text(encoding="utf-8"), yaml)
+        self.assertEqual(captured["confdir"], str(confdir))
+        self.assertEqual(captured["listen_host"], "127.0.0.2")
+        self.assertEqual(captured["listen_port"], 8866)
+        self.assertEqual(captured["scripts"], [str(self.addon)])
+        self.assertTrue(captured["ssl_insecure"])
+        self.assertEqual(captured["connection_strategy"], "lazy")
+        return captured
+
+    def test_native_web_yaml_cannot_override_parent_token_or_owned_options(self) -> None:
+        captured = self.run_with_native_yaml(web=True, parent_token="current-launch-token")
+        self.assertEqual(captured["web_host"], "127.0.0.1")
+        self.assertEqual(captured["web_port"], 8181)
+        self.assertFalse(captured["web_open_browser"])
+        self.assertTrue(captured["accepts_parent_token"])
+        self.assertFalse(captured["accepts_old_password"])
+        self.assertTrue(PasswordHasher().verify(captured["web_password"], "current-launch-token"))
+
+    def test_native_standalone_yaml_password_is_replaced_with_random_auth(self) -> None:
+        captured = self.run_with_native_yaml(web=True)
+        self.assertEqual(captured["web_password"], "")
+        self.assertFalse(captured["accepts_parent_token"])
+        self.assertFalse(captured["accepts_old_password"])
+        self.assertTrue(self.token_from_url(captured["web_url"]))
+
+    def test_native_dump_yaml_cannot_override_owned_proxy_options(self) -> None:
+        self.run_with_native_yaml(web=False)
 
 
 if __name__ == "__main__":

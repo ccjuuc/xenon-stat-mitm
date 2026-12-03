@@ -13,7 +13,7 @@
 ## Windows 用户（推荐，无需 Python）
 
 1. 拿到 **`dist\xl_stat_mitm\` 整个目录**（非单文件：含 `xl_stat_mitm.exe` + `_internal\`）
-2. 运行 `xl_stat_mitm.exe`（若已有本工具 / mitmweb / `--exe` 目标浏览器在跑，会先自动结束再启动）
+2. 运行 `xl_stat_mitm.exe`（会清理当前端口上确认属于本目录工具的旧代理；默认重启完整路径匹配的目标浏览器）
 
 会：启动 mitmweb → 设环境变量 → 开迅雷浏览器 → 打开 http://127.0.0.1:8081  
 
@@ -22,6 +22,10 @@ mitmweb 12 需要登录令牌；默认启动会自动打开本次带令牌的地
 `xl_stat_mitm.exe web --open-browser` 自动打开已认证的界面，或使用代理控制台显示的完整地址。
 
 关闭迅雷浏览器后，本工具（含 mitmweb）会自动退出。
+
+代理默认仅监听 `127.0.0.1`。`start` / `web` / `dump` 可用 `--host=地址` 指定代理监听地址；Web 页面仍只监听本机。无关服务占用端口时会报错退出，不结束该服务；启动失败或中断时会回收本次创建的代理进程。
+
+代理监听地址和端口、Web 端口和登录令牌、域名改写所需的连接策略以本工具启动设置为准，不会被用户目录下的 mitmproxy YAML 配置覆盖；原 CA 目录继续使用。
 
 解码日志：exe 同目录下的 **`xl_stat_logs/xl_stat_decoded.log`**（规则解码结果）
 
@@ -51,7 +55,7 @@ set XL_STAT_BROWSER=D:\path\XunleiBrowser.exe
 xl_stat_mitm.exe
 ```
 
-其它子命令：`xl_stat_mitm.exe web` / `browser` / `dump` / `decode-file ...`
+其它子命令：`xl_stat_mitm.exe config` / `web` / `browser` / `dump` / `decode-file ...`
 
 ---
 
@@ -75,6 +79,8 @@ build_windows.cmd
 产物：`dist\xl_stat_mitm\`（**onedir**，分享整个文件夹）
 
 更新前关闭正在运行的工具。打包先生成到 `build/package/`，成功后更新程序；若目标 EXE 仍在运行，脚本会停止部署并保留新包。`_internal/` 与新包同步并移除过时的运行库，保留 `dist/xl_stat_mitm/` 已有外置配置和日志，不覆盖通用配置及 EXE 专属配置。
+
+缺少的统一配置会从三份源码模板补齐，已有同名统一配置保持不变。
 
 `build_windows.cmd` 和 `start.cmd` 优先使用 `XL_STAT_PYTHON`，其次是项目内 `.venv\Scripts\python.exe`，最后查找符合 Python 3.12+ 要求的系统解释器。可选：`set XL_STAT_PYTHON=C:\path\to\python.exe` 再运行脚本。
 
@@ -104,78 +110,105 @@ macOS / Linux 可先运行 `python3 -m venv .venv`，再运行 `.venv/bin/python
 
 ---
 
-## 按 EXE 和序号／名称选择配置
+## 一个环境一份配置
 
-五类配置统一受 `--exe-index` 控制，文件都放在 **xl_stat_mitm.exe 同目录**（源码运行时放在脚本同目录）。EXE 名称取目标程序文件名，去掉 `.exe`，例如 `XunleiBrowser.exe`：
+五类配置集中在同一个 JSONC 文件中，都受 `--exe-index` 控制。文件放在 **xl_stat_mitm.exe 同目录**（源码运行时放在脚本同目录），EXE 名称取目标文件名去掉 `.exe`。
 
-| 用途 | 通用默认文件 | 进程默认文件 | test 配置示例 |
-|------|--------------|--------------|----------------|
-| 域名映射 | `host_map.json` | `XunleiBrowser_host_map.json` | `XunleiBrowser_test_host_map.json` |
-| 浏览器环境变量 | `env_map.json` | `XunleiBrowser_env_map.json` | `XunleiBrowser_test_env_map.json` |
-| 浏览器命令行参数 | `browser_args.json` | `XunleiBrowser_browser_args.json` | `XunleiBrowser_test_browser_args.json` |
-| 解码规则 | `decode_rules.json` | `XunleiBrowser_decode_rules.json` | `XunleiBrowser_test_decode_rules.json` |
-| 响应改写 | `response_rules.json` | `XunleiBrowser_response_rules.json` | `XunleiBrowser_test_response_rules.json` |
+| 文件 | 用途 |
+|------|------|
+| `config.json` | 通用模板；不指定目标 EXE 或 index 的 `config` / `web` / `dump` 直接使用它 |
+| `XunleiBrowser_config.json` | 迅雷浏览器未指定编号／名称时的独立配置 |
+| `XunleiBrowser_test_config.json` | `--exe-index=test` 的完整配置 |
+| `XunleiBrowser_online_config.json` | `--exe-index=online` 的完整配置 |
+| `XunleiBrowser_2_config.json` | `--exe-index=2` 的完整配置 |
 
-| 启动方式 | 选择规则 |
-|----------|----------|
-| `--exe-index=1` | 每类分别按「该 EXE 第 1 套文件 → 该 EXE 无序号的进程默认文件 → 通用默认文件」选择 |
-| `--exe-index=test` | 每类分别按「该 EXE 的 test 文件 → 该 EXE 的进程默认文件 → 通用默认文件」选择 |
-| 不传 `--exe-index`，存在该 EXE 的编号配置 | 从五类文件中取一个统一的最大序号；每类按「该序号文件 → 进程默认文件 → 通用默认文件」选择 |
-| 不传 `--exe-index`，该 EXE 没有任何编号配置 | 每类先找无序号的 `<EXE>_<文件名>`，例如 `XunleiBrowser_env_map.json`；缺少的回退到对应的通用默认文件 |
-| `web` / `dump` 未指定 EXE 和序号 | 五类均选择通用默认文件；这两种命令不启动目标浏览器，不应用其环境变量和命令行参数 |
+结构如下，每一组的写法在后文说明：
 
-序号为不带前导零的正整数，按数字比较，`10` 大于 `9`。显式指定序号时，**不会改用其他序号**。例如存在 `XunleiBrowser_2_env_map.json` 和 `XunleiBrowser_1_host_map.json`，自动选择时统一使用序号 2：环境变量用前者，域名映射因缺少序号 2 文件而依次查找 `XunleiBrowser_host_map.json`、`host_map.json`，不会使用序号 1 的文件。
+```jsonc
+{
+  "version": 1,
+  "host_map": { "hosts": {}, "host_rewrite": {} },
+  "env_map": {},
+  "browser_args": { "args": [] },
+  "decode_rules": { "rules": [] },
+  "response_rules": { "rules": [] }
+}
+```
 
-也支持 `test`、`online`、`qa-2` 等名称：以英文字母开头，后续可包含英文字母、数字、`_` 和 `-`，文件名匹配不区分大小写。名称配置必须显式指定，**不参与自动最大序号选择**；只存在名称配置而未传参数时，使用进程默认／通用默认。`test` 是独立名称，不是序号 `1` 的别名；缺少它时仍按上述三级规则回退。
+**选中后只读取这一份文件。** 缺少的组视为空，不再从默认文件或其他环境补齐；例如 `host_map` 为空就没有域名映射，缺少 `response_rules` 就不改写响应。`{}` 是合法的全空配置。文件有误时启动报错，不切换到其他环境。所有文件支持 `//` 和 `/* */` 注释，字符串中的 URL 不受影响。
 
-因此 `host_map.json` 是所有进程的通用默认，`XunleiBrowser_host_map.json` 是迅雷浏览器的进程默认：后者存在时优先于前者。环境变量、浏览器命令行参数、解码规则和响应改写采用相同的三级回退。
+### 自动创建与首次保存参数
 
-每类只加载一份文件，不叠加内容。空配置合法：`host_map` / `env_map` 可写成 `{}`，浏览器命令行参数可写成 `{}` 或 `{"args": []}`，解码规则和响应改写可写成 `{"rules": []}`。选中文件内容有误则报错，不切换其他环境；对应通用文件也不存在时，沿用打包资源或内置默认生成配置。启动日志显示实际加载路径，代理子进程沿用本次选定的文件。
+指定目标 EXE 和 `--exe-index=test`，即选择 `<EXE>_test_config.json`。文件不存在时，优先使用包内同名模板，再从 `<EXE>_config.json`、`config.json` 的可用模板初始化。因此删除 test 文件后重新创建，会恢复包内的 test 初始设置。只在创建时复制模板，后续各环境独立；不会复制另一个名称／编号的配置。
+
+不传 `--exe-index` 时，从该 EXE 的统一配置名中选出**最大正整数编号**；没有数字编号时选择或创建 `<EXE>_config.json`。`test`、`online`、`qa-2` 等名称必须显式指定，不参与最大编号选择。数字不允许前导零；名称以英文字母开头，后续可含字母、数字、`_`、`-`，文件名匹配不区分大小写。
+
+首次创建配置时，启动命令中转传给目标 EXE 的参数会保存进 `browser_args.args`。配置已存在后，命令行参数仅覆盖本次运行，不写回文件。`--exe`、`--exe-index`、代理监听端口等工具自身选项不存入 `browser_args`。
+
+可先用 `config` 命令初始化或验证配置，**不会启动代理或目标 EXE**：
+
+```bat
+REM 初始化或验证通用配置
+xl_stat_mitm.exe config
+
+REM 首次创建 qa 配置并保存目标程序参数；已有文件只验证，不覆盖
+xl_stat_mitm.exe config --exe="G:\xl-browser\src\out\release_64\XunleiBrowser.exe" --exe-index=qa --enable-logging --remote-debugging-port=9223
+```
+
+启动日志显示实际选中的统一文件路径，代理子进程沿用同一文件。
 
 ### 测试与线上共用一套程序
 
-只需为有差异的配置提供编号或名称文件，共用的配置保留通用默认。例如测试与线上使用不同的域名映射和浏览器参数：
+新构建只提供以下三份外置模板，不再分别发布五类配置文件：
 
 ```text
 xl_stat_mitm.exe
 _internal/
-host_map.json                      # 通用默认，建议为 {}
-env_map.json                       # 两种环境共用
-browser_args.json                  # 通用默认，内容为 {"args": []}
-decode_rules.json                  # 两种环境共用
-response_rules.json                # 默认禁用的响应改写示例
-XunleiBrowser_test_host_map.json    # 测试域名映射
-XunleiBrowser_online_host_map.json  # 线上，内容为 {}
-XunleiBrowser_test_browser_args.json   # 测试浏览器启动参数
-XunleiBrowser_online_browser_args.json # 线上，内容为 {}
+config.json                       # 通用模板：域名映射为空
+XunleiBrowser_test_config.json     # 39 条 IP 映射、2 条域名改写及四个测试启动参数
+XunleiBrowser_online_config.json   # 域名映射和额外启动参数为空
 ```
 
+三份模板都保留默认代理环境变量、迅数解码规则及九条默认禁用的响应改写示例；线上模板不会启用测试映射或响应改写。
+
 ```bat
-REM 测试：test 域名映射和浏览器参数，其余使用通用配置
+REM 测试：加载 test 文件全部五组配置
 xl_stat_mitm.exe --exe-index=test
 
-REM 线上：online 域名映射和浏览器参数，其余使用通用配置
+REM 线上：加载 online 文件全部五组配置
 xl_stat_mitm.exe --exe-index=online
 
-REM 指定目标程序，四个测试参数从 XunleiBrowser_test_browser_args.json 加载
+REM 四个测试参数从 test 文件的 browser_args 加载
 xl_stat_mitm.exe --exe="G:\xl-browser\src\out\release_64\XunleiBrowser.exe" --exe-index=test
 
-REM 命令行中的同名浏览器参数覆盖配置；其余配置参数保留
+REM 本次覆盖调试端口，不修改 test 文件
 xl_stat_mitm.exe --exe="G:\xl-browser\src\out\release_64\XunleiBrowser.exe" --exe-index=test --remote-debugging-port=9333
 
-REM 仅启动代理，也可以指定配置所属的 EXE 和序号
+REM 只启动代理，使用 chrome 的第 2 套配置
 xl_stat_mitm.exe web --exe=chrome.exe --exe-index=2
 ```
 
-如果测试环境的环境变量也不同，再添加 `XunleiBrowser_test_env_map.json`；解码规则和响应改写同理。该文件需包含本环境完整配置，不会与通用文件合并。原有数字序号和 `XunleiBrowser_1_host_map.json` 等文件继续支持。
+`start`（默认命令）、`browser`、`web`、`dump` 和 `config` 都支持 `--exe-index`。`browser` 只应用 `env_map` 和 `browser_args` 启动目标程序；需要同时切换代理规则时重新运行 `start`。`web` / `dump` 不启动目标浏览器，也不会把 `browser_args` 传给 mitmproxy。
 
-`start`（默认命令）、`browser`、`web`、`dump` 都支持 `--exe-index`。`browser` 应用所选环境变量和命令行参数来启动浏览器，不会更改已运行代理的域名映射、解码规则或响应改写；需要同时切换时重新运行 `start`。目标程序自身的测试环境开关可写入对应的 `browser_args.json`；`web` / `dump` 不会将这些参数传给 mitmproxy。
+| 配置组 | 修改后生效时机 |
+|--------|----------------|
+| `host_map` | 重启工具／mitmweb |
+| `env_map`、`browser_args` | 重新启动目标浏览器 |
+| `decode_rules`、`response_rules` | 保存当前选中的文件后，后续请求／响应热更新 |
 
 ---
 
 ## 浏览器环境变量（可配置）
 
-启动浏览器时按上述规则加载 `env_map.json` 或对应的 EXE / 序号／名称配置。默认内容：
+可选 `--no-close-browser`（`start` / `browser`，也支持省略 `start`）：保留已运行的目标浏览器，不强制结束，也不启动替代进程。`start` 仍会启动 mitmweb、打开带登录令牌的 Web 页面，并等待浏览器退出。未传此参数时保持原行为。
+
+```bat
+xl_stat_mitm.exe start --exe="G:\xl-browser\src\out\release_64\XunleiBrowser.exe" --exe-index=hosts_capture --no-close-browser
+```
+
+已有进程无法接收新的 `env_map` / 浏览器参数，因此只有原本已配置为使用该代理的流量能够被抓取。如果浏览器未运行，该参数仍正常启动浏览器并应用配置。`--` 后的同名参数会透传给目标程序。
+
+启动浏览器时读取所选统一文件的 `env_map`。以下是该组的默认内容（替换 `env_map` 的值，不是整个文件）：
 
 ```json
 {
@@ -201,9 +234,9 @@ xl_stat_mitm.exe web --exe=chrome.exe --exe-index=2
 
 ## 浏览器命令行参数（可配置）
 
-`browser_args.json` 保存传给 `--exe` 指定目标程序的命令行参数。它与 `env_map.json` 不同：前者组成目标进程的 `argv`，后者设置目标进程的环境变量。`--exe`、`--exe-index`、代理端口等 **xl_stat_mitm 自身的选项仍写在启动命令中，不放进此文件**。
+所选统一文件的 `browser_args` 保存传给 `--exe` 指定目标程序的命令行参数；`env_map` 设置目标进程的环境变量。`--exe`、`--exe-index`、代理端口等 **xl_stat_mitm 自身的选项仍写在启动命令中，不放进 browser_args**。
 
-测试配置 `XunleiBrowser_test_browser_args.json` 已提供以下参数：
+`XunleiBrowser_test_config.json` 的 `browser_args` 已提供以下内容：
 
 ```jsonc
 {
@@ -217,11 +250,11 @@ xl_stat_mitm.exe web --exe=chrome.exe --exe-index=2
 }
 ```
 
-使用 `xl_stat_mitm.exe --exe="G:\xl-browser\src\out\release_64\XunleiBrowser.exe" --exe-index=test`，即可将上述四项参数传给浏览器。`XunleiBrowser_online_browser_args.json` 为 `{}`，选择 `--exe-index=online` 时不从配置追加参数。
+使用 `xl_stat_mitm.exe --exe="G:\xl-browser\src\out\release_64\XunleiBrowser.exe" --exe-index=test`，即可将上述四项参数传给浏览器。`XunleiBrowser_online_config.json` 的 `browser_args.args` 为空，选择 `--exe-index=online` 时不从配置追加参数。
 
 推荐将带值选项写成一个字符串，如 `"--remote-debugging-port=9223"`；也支持拆成两个字符串 `"--remote-debugging-port", "9223"`。包含空格的值保留在对应字符串内，例如 `"--user-data-dir=C:\\Browser Profiles\\test"`，不要额外包裹命令行引号。
 
-命令行显式传入的同名选项优先，支持 `--key=value` 和 `--key value`。例如配置中的端口为 `9223`，启动命令再加 `--remote-debugging-port=9333`，浏览器收到的端口就是 `9333`，其余配置参数继续保留。不同配置文件之间仍是整文件选择，不会合并；`{}` 或 `{"args": []}` 可关闭该环境的配置参数，命令行显式参数仍会转传。
+命令行显式传入的同名选项优先，支持 `--key=value` 和 `--key value`。例如配置中的端口为 `9223`，启动命令再加 `--remote-debugging-port=9333`，浏览器收到的端口就是 `9333`，其余配置参数继续保留。配置已存在时，显式命令行参数不会保存进文件；将 `browser_args` 设为 `{}` 或 `{"args": []}` 可清空该环境的默认参数，显式命令行参数仍会转传。
 
 拆分写法会将开关后紧跟且不以 `-` 开头的一项视为它的值。为避免布尔开关后面的 URL 或文件被误认为值，建议带值选项使用 `=`，位置参数放在 `--` 后。配置数组中的 `"--"` 会作为目标程序的分隔符保留。启动命令中的第一个 `--` 由工具消费，用来强制转传后续参数；若目标程序也需要这个分隔符，可写成 `xl_stat_mitm.exe --exe-index=test -- -- https://example.com`。
 
@@ -231,7 +264,7 @@ xl_stat_mitm.exe web --exe=chrome.exe --exe-index=2
 
 ## 域名映射（自动加载）
 
-按上述规则加载 `host_map.json` 或对应的 EXE / 序号／名称配置。同名 EXE 共用这组配置，可用序号或名称区分。文件内分成两组：
+读取所选统一文件的 `host_map`。同名 EXE 可用序号或名称区分配置。以下内容是 `host_map` 的值，分为两组：
 
 ```jsonc
 {
@@ -267,30 +300,19 @@ xl_stat_mitm.exe web --exe=chrome.exe --exe-index=2
 
 请求 `https://api-pan.xunlei.com/api` 时，上游 Host / SNI 为 `api-alpha-drive.office.k8s.xunlei.cn`，实际连接 `10.10.63.137`。若 `hosts` 没有改写后的域名 B，则按 B 正常解析，**不会回退到 `hosts[A]`**。`host_rewrite` 不递归：即使另有 B → C，也只执行 A → B；没有域名替换时，直接查原域名的 `hosts`。
 
-两组共用同一份文件和 `--exe-index` 选择结果，仍按「指定序号／名称文件 → 进程默认文件 → 通用默认文件」整文件回退。选中文件缺少某组时，该组视为空；空组不会从默认配置补充条目。写成 `{}` 或 `{"hosts": {}, "host_rewrite": {}}` 可全部禁用。
+两组共用所选统一文件。缺少某组时，该组视为空，不从默认配置补充条目。将 `host_map` 设为 `{}` 或 `{"hosts": {}, "host_rewrite": {}}` 可全部禁用。
 
-**兼容旧的扁平格式**，目标值为 IP 的条目归入 `hosts`，目标值为域名的条目归入 `host_rewrite`：
+改映射时，直接编辑启动日志中显示的统一文件中的 `host_map`。支持 JSONC 的 `//` 和 `/* */` 注释，可注释单条映射来禁用；其他组同样支持注释。
 
-```json
-{
-  "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
-  "login.xunlei.com": "39.108.58.239"
-}
-```
-
-归类后同样按「一次域名替换 → 查询连接 IP」执行，因此旧格式中的 A → B 和 B → IP 也可以组合生效。
-
-改映射时，直接编辑启动日志中显示的配置文件。支持 JSONC 的 `//` 和 `/* */` 注释，可注释单条映射来禁用；`decode_rules.json` / `env_map.json` / `browser_args.json` / `response_rules.json` 同样支持这些注释。
-
-域名映射在启动时加载，修改后需**重启 mitmweb**才会生效。`decode_rules` 和 `response_rules` 仍按各自文件变更热加载。解码规则在运行中被删除或暂时写坏时，会警告并保留上一次有效规则；文件修复后继续从原路径重载，不切换到默认配置。
+域名映射在启动时加载，修改后需**重启 mitmweb**才会生效。`decode_rules` 和 `response_rules` 根据这份统一文件的变更热加载。解码规则在运行中被删除或暂时写坏时，会警告并保留上一次有效规则；文件修复后继续从原路径重载，不切换到默认配置。
 
 ---
 
 ## 响应改写（修改返回内容和状态码）
 
-`response_rules.json` 会**真正修改返回给客户端的响应**。服务器仍会收到并执行请求，代理收到响应后再改写；它不是跳过服务器的本地 mock。`decode_rules.json` 则只负责解码展示，不修改实际流量。
+统一文件的 `response_rules` 会**真正修改返回给客户端的响应**。服务器仍会收到并执行请求，代理收到响应后再改写；它不是跳过服务器的本地 mock。`decode_rules` 则只负责解码展示，不修改实际流量。
 
-配置按前述三级规则选择。例如用 `--exe-index=test` 启动时，依次查找 `XunleiBrowser_test_response_rules.json`、`XunleiBrowser_response_rules.json`、`response_rules.json`，只加载其中一份。默认文件附带 9 条带中文注释的常用示例，全部为 `enabled: false`，因此默认不改流量。选择需要的示例，调整匹配条件及返回内容后再启用。
+例如用 `--exe-index=test` 启动时，编辑 `XunleiBrowser_test_config.json` 的 `response_rules`。三份模板附带 9 条带中文注释的常用示例，全部为 `enabled: false`，因此默认不改流量。选择需要的示例，调整匹配条件及返回内容后再启用。
 
 | 示例 | 匹配路径 | 修改效果 |
 |------|----------|----------|
@@ -308,7 +330,7 @@ xl_stat_mitm.exe web --exe=chrome.exe --exe-index=2
 
 ### 修改指定接口的响应
 
-将以下内容保存为 EXE 同目录的 `XunleiBrowser_test_response_rules.json`，把域名和路径改成实际接口：
+将 `XunleiBrowser_test_config.json` 中的 `response_rules` 替换为以下对象，把域名和路径改成实际接口（保留文件里的其他组）：
 
 ```json
 {
@@ -355,6 +377,8 @@ xl_stat_mitm.exe --exe-index=test
 
 Host 和 URL 使用客户端的原始目标，`host_map` 改写上游目标不影响匹配。每个字段可以是单个值或数组；**不同字段必须同时满足，同一数组内任意一个值匹配即可**。例如 `"method": ["GET", "POST"]`、`"status_code": [500, 502]`。
 
+在 mitmweb 中编辑请求后重放，会按本次编辑后的原始目标重新匹配；未改目标的重放只应用一次域名映射，不沿用上次改写结果继续执行下一条映射。
+
 规则从上到下检查，**第一条启用且匹配的规则生效**，不继续叠加后续规则。每条规则至少提供一个匹配条件和一个改写动作。
 
 ### 仅修改状态码或正文
@@ -391,21 +415,23 @@ Host 和 URL 使用客户端的原始目标，`host_map` 改写上游目标不�
 
 `status_code` 为 200–599 的整数。`json` 可以是任意 JSON 值，包括数组和 `null`；`body` 必须是字符串，二者不能同时设置，都是**替换整个正文**。`headers` 中字符串表示设置响应头，`null` 表示删除。HEAD 请求及 204、205、304 状态遵循无正文规则，不会发送配置中的正文。
 
+不支持在 `headers` 中设置或删除 `Content-Encoding`，这类配置会报错；替换正文时工具会自动清理原压缩信息。替换上游 206 的完整正文且未指定状态码时，自动改为 200 并清理旧的 Range 信息；可以显式设置其他状态码，但不能将 `status_code: 206` 与 `body` / `json` 组合。仅修改普通响应头时仍保留合法的 206 正文和范围信息。
+
 ### 关闭规则与线上隔离
 
-关闭单条规则，将其 `enabled` 改为 `false`；关闭所选文件全部改写，保存为：
+关闭单条规则，将其 `enabled` 改为 `false`；关闭所选环境的全部改写，将 `response_rules` 设为：
 
 ```json
 { "rules": [] }
 ```
 
-例如创建 `XunleiBrowser_online_response_rules.json`，内容为上述空规则，然后使用 `--exe-index=online` 启动。空配置会停止回退，因此即使通用 `response_rules.json` 有启用的规则，线上也不会加载它。删除所选文件在本次运行中会保留旧规则，下次启动则重新按三级规则选择，**不能用删除文件代替关闭规则**。
+例如在 `XunleiBrowser_online_config.json` 中将 `response_rules` 设为上述空对象，然后使用 `--exe-index=online` 启动。其他文件中的启用规则不会补入线上配置。删除所选文件在本次运行中会保留旧规则，下次启动可能重新初始化该配置，**不能用删除文件代替关闭规则**。
 
 ---
 
 ## 解码规则（可配置）
 
-启动时按上述规则加载 `decode_rules.json` 或对应的 EXE / 序号／名称配置，并监控所选文件的变更以重载规则。默认包含迅数 `data_list` 规则，可自行增删：
+启动时读取统一文件的 `decode_rules`，并监控所选文件的变更以重载规则。模板默认包含迅数 `data_list` 规则，可自行增删。以下示例只替换 `decode_rules` 的值：
 
 ```json
 {
@@ -515,6 +541,8 @@ request / response 的解码展示都通过 `xl-decoded` content view 完成；�
 
 轮转文件也放在 `xl_stat_logs` 目录，文件名为 `xl_stat_decoded.log.1`、`xl_stat_decoded.log.2` 等。限制可按规则覆盖；
 未配置时使用以上安全默认值。
+
+HTTP 正文解压也受大小限制：流量日志最多解析 1 MiB 正文，规则的 body / form / json 提取使用 `max_input_bytes` 上限。gzip、deflate、Brotli 和 zstd 均按上限解压；超限或无法安全解压时，日志记录摘要，规则提取报告失败，不完整展开正文，也不改变实际转发的原始字节。已识别的二进制媒体只记录类型和大小。
 
 ### pipeline（按序处理）
 

@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import gzip
 import io
+import ipaddress
 import json
 import os
 import re
 import secrets
+import shlex
 import socket
 import subprocess
 import sys
@@ -26,23 +29,17 @@ import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
-from typing import Any
 
-from response_rewrite import _jsonc, load_rules_file
+from response_rewrite import load_rules_file
 from host_mapping import HostMapConfig, parse_host_map
+from config_store import (
+    CONFIG_FILENAME, create_document, is_unified_path, read_json, read_section,
+    validate_decode_rules, validate_document,
+)
 
 
 def _frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
-
-
-def _strip_jsonc(text: str) -> str:
-    """Strip JSON comments/trailing commas while preserving argv string contents."""
-    return _jsonc(text)
-
-
-def _loads_jsonc(text: str) -> Any:
-    return json.loads(_strip_jsonc(text))
 
 
 def _app_dir() -> Path:
@@ -87,20 +84,10 @@ def _reset_decode_log() -> None:
 
 
 HOST_MAP_FILENAME = "host_map.json"
-HOST_MAP_USER = HERE / HOST_MAP_FILENAME
-HOST_MAP_BUNDLED = _resource_dir() / HOST_MAP_FILENAME
 ENV_MAP_FILENAME = "env_map.json"
-ENV_MAP_USER = HERE / ENV_MAP_FILENAME
-ENV_MAP_BUNDLED = _resource_dir() / ENV_MAP_FILENAME
 DECODE_RULES_FILENAME = "decode_rules.json"
-DECODE_RULES_USER = HERE / DECODE_RULES_FILENAME
-DECODE_RULES_BUNDLED = _resource_dir() / DECODE_RULES_FILENAME
 RESPONSE_RULES_FILENAME = "response_rules.json"
-RESPONSE_RULES_USER = HERE / RESPONSE_RULES_FILENAME
-RESPONSE_RULES_BUNDLED = _resource_dir() / RESPONSE_RULES_FILENAME
 BROWSER_ARGS_FILENAME = "browser_args.json"
-BROWSER_ARGS_USER = HERE / BROWSER_ARGS_FILENAME
-BROWSER_ARGS_BUNDLED = _resource_dir() / BROWSER_ARGS_FILENAME
 ENV_HOST_MAP_FILE = "XL_STAT_HOST_MAP_FILE"
 ENV_ENV_MAP_FILE = "XL_STAT_ENV_MAP_FILE"
 ENV_DECODE_RULES_FILE = "XL_STAT_DECODE_RULES_FILE"
@@ -111,18 +98,16 @@ CONFIG_FILENAMES = (
     HOST_MAP_FILENAME, ENV_MAP_FILENAME, DECODE_RULES_FILENAME, RESPONSE_RULES_FILENAME,
     BROWSER_ARGS_FILENAME,
 )
+CONFIG_ENV_VARS = (
+    ENV_HOST_MAP_FILE, ENV_ENV_MAP_FILE, ENV_DECODE_RULES_FILE,
+    ENV_RESPONSE_RULES_FILE, ENV_BROWSER_ARGS_FILE,
+)
 DEFAULT_RESPONSE_RULES: dict = {"rules": []}
 DEFAULT_BROWSER_ARGS: dict = {"args": []}
 os.environ.setdefault("XL_STAT_DECODE_LOG", str(LOG))
 os.environ.setdefault("XL_STAT_TRAFFIC_LOG_DIR", str(TRAFFIC_LOG_DIR))
 
-# Built-in defaults (also shipped as host_map.json next to exe).
-DEFAULT_HOST_MAP: dict[str, str] = {
-    "api-pan.xunlei.com": "api-alpha-drive.office.k8s.xunlei.cn",
-    "api-shoulei-ssl.xunlei.com": "test.api-shoulei-ssl.xunlei.com",
-}
-
-# Built-in browser env defaults (also shipped as env_map.json next to exe).
+# Built-in browser environment defaults for a new unified config.json.
 # Placeholders: {host} / {port} / {web_port} replaced at launch time.
 DEFAULT_ENV_MAP: dict[str, str] = {
     "_XL_STAT_5128fec1-a854-489a-9c56-9e022f487759_": "1",
@@ -130,7 +115,7 @@ DEFAULT_ENV_MAP: dict[str, str] = {
     "_XL_STAT_Proxy_Port": "{port}",
 }
 
-# Built-in decode rules (also shipped as decode_rules.json next to exe).
+# Built-in decode rules for a new unified config.json.
 DEFAULT_MAX_INPUT_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 DEFAULT_LOG_ROTATE_BYTES = 50 * 1024 * 1024
@@ -231,67 +216,8 @@ def _parse_str_map_obj(obj: object) -> dict[str, str]:
     return out
 
 
-def _ensure_json_beside_exe(
-    user_path: Path,
-    bundled_path: Path,
-    default_obj: object,
-    label: str,
-) -> Path:
-    """Ensure editable JSON config exists next to exe/script."""
-    if user_path.is_file():
-        return user_path
-    src = bundled_path if bundled_path.is_file() else None
-    try:
-        if src is not None:
-            user_path.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-        else:
-            user_path.write_text(
-                json.dumps(default_obj, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-        print(f"Created {label}: {user_path}")
-    except OSError as e:
-        print(f"[WARN] cannot create {user_path}: {e}", file=sys.stderr)
-    return user_path
-
-
-def ensure_user_host_map_file() -> Path:
-    return _ensure_json_beside_exe(
-        HOST_MAP_USER, HOST_MAP_BUNDLED, DEFAULT_HOST_MAP, "host map config"
-    )
-
-
-def ensure_user_env_map_file() -> Path:
-    return _ensure_json_beside_exe(
-        ENV_MAP_USER, ENV_MAP_BUNDLED, DEFAULT_ENV_MAP, "env map config"
-    )
-
-
-def ensure_user_decode_rules_file() -> Path:
-    return _ensure_json_beside_exe(
-        DECODE_RULES_USER,
-        DECODE_RULES_BUNDLED,
-        DEFAULT_DECODE_RULES,
-        "decode rules config",
-    )
-
-
-def ensure_user_response_rules_file() -> Path:
-    return _ensure_json_beside_exe(
-        RESPONSE_RULES_USER,
-        RESPONSE_RULES_BUNDLED,
-        DEFAULT_RESPONSE_RULES,
-        "response rules config",
-    )
-
-
-def ensure_user_browser_args_file() -> Path:
-    return _ensure_json_beside_exe(
-        BROWSER_ARGS_USER,
-        BROWSER_ARGS_BUNDLED,
-        DEFAULT_BROWSER_ARGS,
-        "browser args config",
-    )
+def ensure_user_config_file() -> Path:
+    return resolve_runtime_config_files()[HOST_MAP_FILENAME]
 
 
 def _profile_files() -> dict[str, Path]:
@@ -304,7 +230,7 @@ def _resolve_config_index(
 ) -> int | str | None:
     if browser is None or exe_index is not None:
         return exe_index
-    suffixes = "|".join(re.escape(name) for name in CONFIG_FILENAMES)
+    suffixes = re.escape(CONFIG_FILENAME)
     pattern = re.compile(
         rf"{re.escape(browser.stem)}_([1-9][0-9]*)_(?:{suffixes})",
         re.IGNORECASE,
@@ -317,64 +243,109 @@ def _resolve_config_index(
     return max(indices, default=None)
 
 
-def _select_config_file(
-    filename: str, files: dict[str, Path], browser: Path | None,
-    exe_index: int | str | None,
-) -> Path:
-    """Choose one whole file: indexed EXE, EXE default, then shared default."""
-    if browser is not None:
-        names = []
-        if exe_index is not None:
-            names.append(f"{browser.stem}_{exe_index}_{filename}")
-        names.append(f"{browser.stem}_{filename}")
-        for name in names:
-            selected = files.get(name.casefold())
-            if selected is not None:
-                return selected
-    ensure_default = {
-        HOST_MAP_FILENAME: ensure_user_host_map_file,
-        ENV_MAP_FILENAME: ensure_user_env_map_file,
-        DECODE_RULES_FILENAME: ensure_user_decode_rules_file,
-        RESPONSE_RULES_FILENAME: ensure_user_response_rules_file,
-        BROWSER_ARGS_FILENAME: ensure_user_browser_args_file,
-    }
-    return ensure_default[filename]()
-
-
 def select_config_files(
     browser: Path | None = None, exe_index: int | str | None = None,
 ) -> dict[str, Path]:
-    """Use one index across all config types; fall back separately per file."""
-    files = _profile_files()
-    exe_index = _resolve_config_index(files, browser, exe_index)
-    return {
-        name: _select_config_file(name, files, browser, exe_index)
-        for name in CONFIG_FILENAMES
-    }
+    """Select one unified configuration for all five internal section keys."""
+    return resolve_runtime_config_files(browser, exe_index)
 
 
-def select_config_file(
-    filename: str, browser: Path | None = None, exe_index: int | str | None = None,
-) -> Path:
-    files = _profile_files()
-    exe_index = _resolve_config_index(files, browser, exe_index)
-    return _select_config_file(filename, files, browser, exe_index)
+class RuntimeConfigPaths(dict[str, Path]):
+    """The five section keys share one path; creation may consume CLI arguments."""
+
+    cli_args_saved = False
 
 
-def select_host_map_file(
+def _default_config_document() -> dict:
+    return copy.deepcopy({
+        "version": 1,
+        "host_map": {"hosts": {}, "host_rewrite": {}},
+        "env_map": DEFAULT_ENV_MAP,
+        "browser_args": DEFAULT_BROWSER_ARGS,
+        "decode_rules": DEFAULT_DECODE_RULES,
+        "response_rules": DEFAULT_RESPONSE_RULES,
+    })
+
+
+def resolve_runtime_config_files(
     browser: Path | None = None, exe_index: int | str | None = None,
-) -> Path:
-    return select_config_file(HOST_MAP_FILENAME, browser, exe_index)
+    cli_args: list[str] | None = None,
+) -> RuntimeConfigPaths:
+    """Select or create one independent profile for all runtime configuration."""
+    files = _profile_files()
+    exe_index = _resolve_config_index(files, browser, exe_index)
+    prefix = "" if browser is None else browser.stem + "_"
+    if browser is not None and exe_index is not None:
+        prefix += str(exe_index) + "_"
+    filename = prefix + CONFIG_FILENAME
+    path = files.get(filename.casefold(), HERE / filename)
+    created = False
+    try:
+        if not path.exists():
+            # A matching bundled profile is a fresh-install template, never
+            # another named environment. EXE/global defaults are next choices.
+            resource_dir = _resource_dir()
+            resource_files = (
+                {item.name.casefold(): item for item in resource_dir.iterdir() if item.is_file()}
+                if resource_dir.is_dir() else {}
+            )
+            template = resource_files.get(filename.casefold())
+            if template is None:
+                names = []
+                if browser is not None and exe_index is not None:
+                    names.append(f"{browser.stem}_{CONFIG_FILENAME}")
+                names.append(CONFIG_FILENAME)
+                template = next((files[name.casefold()] for name in names if name.casefold() in files), None)
+                if template is None:
+                    template = next((resource_files[name.casefold()] for name in names if name.casefold() in resource_files), None)
+            document = (
+                copy.deepcopy(validate_document(read_json(template)))
+                if template is not None else _default_config_document()
+            )
+            if cli_args:
+                # Initial creation remembers the exact target argument defaults.
+                validate_document(document)
+                configured = document.get("browser_args", {}).get("args", [])
+                document["browser_args"] = {"args": merge_browser_args(configured, cli_args)}
+            created = create_document(path, document)
+            if created:
+                print(f"Created unified config: {path}")
+        # Also validate the winner if another process created it concurrently.
+        validate_document(read_json(path))
+    except (OSError, ValueError) as exc:
+        _die(f"invalid unified config ({path}): {exc}")
+    paths = RuntimeConfigPaths({name: path for name in CONFIG_FILENAMES})
+    paths.cli_args_saved = created and bool(cli_args)
+    return paths
+
+
+def _runtime_browser_args(config_paths: dict[str, Path], cli_args: list[str]) -> list[str]:
+    configured, _ = load_browser_args_beside_exe(config_paths[BROWSER_ARGS_FILENAME])
+    if getattr(config_paths, "cli_args_saved", False):
+        return configured
+    return merge_browser_args(configured, cli_args)
+
+
+def _inherited_config_path() -> Path:
+    inherited = {Path(os.environ[key]).resolve() for key in CONFIG_ENV_VARS if os.environ.get(key)}
+    if not inherited:
+        return ensure_user_config_file().resolve()
+    if len(inherited) != 1:
+        _die("all XL_STAT_*_FILE settings must select the same unified config")
+    path = inherited.pop()
+    if not is_unified_path(path):
+        _die(f"unsupported configuration filename: {path}; use config.json or <EXE>[_<INDEX>]_config.json")
+    return path
 
 
 def load_host_map_beside_exe(
     path: Path | None = None,
 ) -> tuple[HostMapConfig, Path]:
     """Load the selected file; invalid profiles must not switch environments."""
-    path = path if path is not None else ensure_user_host_map_file()
+    path = path if path is not None else ensure_user_config_file()
     if path.is_file():
         try:
-            obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
+            obj = read_section(path, "host_map")
             host_map = parse_host_map(obj)
         except Exception as e:  # noqa: BLE001
             _die(f"invalid host map JSON ({path}): {e}")
@@ -387,10 +358,10 @@ def load_env_map_beside_exe(
     path: Path | None = None,
 ) -> tuple[dict[str, str], Path]:
     """Load the selected browser environment without merging defaults."""
-    path = path if path is not None else ensure_user_env_map_file()
+    path = path if path is not None else ensure_user_config_file()
     if path.is_file():
         try:
-            obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
+            obj = read_section(path, "env_map")
             if not isinstance(obj, dict) or any(
                 isinstance(value, (dict, list)) for value in obj.values()
             ):
@@ -424,18 +395,10 @@ def _print_str_map(title: str, mapping: dict[str, str], source: str = "") -> Non
 
 
 def load_decode_rules_beside_exe(path: Path | None = None) -> tuple[list, Path]:
-    path = path if path is not None else ensure_user_decode_rules_file()
+    path = path if path is not None else ensure_user_config_file()
     if path.is_file():
         try:
-            obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
-            if isinstance(obj, list):
-                rules = obj
-            elif isinstance(obj, dict):
-                rules = obj.get("rules", [])
-            else:
-                raise ValueError("expected a rules array or an object containing rules")
-            if not isinstance(rules, list) or any(not isinstance(r, dict) for r in rules):
-                raise ValueError("rules must be an array of objects")
+            rules = validate_decode_rules(read_section(path, "decode_rules"))
         except Exception as e:  # noqa: BLE001
             _die(f"invalid decode rules JSON ({path}): {e}")
     else:
@@ -448,7 +411,7 @@ def load_decode_rules_beside_exe(path: Path | None = None) -> tuple[list, Path]:
 
 
 def load_response_rules_beside_exe(path: Path | None = None) -> tuple[list, Path]:
-    path = path if path is not None else ensure_user_response_rules_file()
+    path = path if path is not None else ensure_user_config_file()
     try:
         rules = load_rules_file(path)
     except (OSError, ValueError) as e:
@@ -458,9 +421,9 @@ def load_response_rules_beside_exe(path: Path | None = None) -> tuple[list, Path
 
 def load_browser_args_beside_exe(path: Path | None = None) -> tuple[list[str], Path]:
     """Load one complete target-program argv config; an empty object disables it."""
-    path = path if path is not None else ensure_user_browser_args_file()
+    path = path if path is not None else ensure_user_config_file()
     try:
-        obj = _loads_jsonc(path.read_text(encoding="utf-8-sig"))
+        obj = read_section(path, "browser_args")
         if not isinstance(obj, dict):
             raise ValueError("expected an object containing args")
         unknown = set(obj) - {"args"}
@@ -491,7 +454,17 @@ def _resolve_and_apply_configs(
             or exe_index is not None
         )
         browser = resolve_browser(browser_arg) if has_target else None
-        config_paths = select_config_files(browser, exe_index)
+        config_paths = resolve_runtime_config_files(
+            browser, exe_index, getattr(args, "browser_args", None),
+        )
+    selected_paths = {path.resolve() for path in config_paths.values()}
+    if len(selected_paths) != 1 or any(not is_unified_path(path) for path in selected_paths):
+        _die("all configuration sections must use one unified config.json file")
+    for path in selected_paths:
+        try:
+            validate_document(read_json(path))
+        except (OSError, ValueError) as exc:
+            _die(f"invalid unified config ({path}): {exc}")
     host_map, host_path = load_host_map_beside_exe(config_paths[HOST_MAP_FILENAME])
     _, env_path = load_env_map_beside_exe(config_paths[ENV_MAP_FILENAME])
     rules, rules_path = load_decode_rules_beside_exe(config_paths[DECODE_RULES_FILENAME])
@@ -612,10 +585,9 @@ def _add_config_index_arg(parser: argparse.ArgumentParser) -> None:
         type=_parse_exe_index,
         metavar="INDEX",
         help=(
-            "select <EXE>_<INDEX>_<config>.json; INDEX can be 1, 2, test, online, etc. "
-            "Applies to host_map, env_map, decode_rules, response_rules and browser_args "
-            "(default: highest numeric index across these configs; "
-            "fallback: <EXE>_<config>.json, <config>.json)"
+            "select <EXE>_<INDEX>_config.json; INDEX can be 1, 2, test, online, etc. "
+            "Default: highest numeric index, or <EXE>_config.json. "
+            "Missing profiles are created from EXE/shared unified templates."
         ),
     )
 
@@ -670,11 +642,17 @@ def _apply_proxy_env(
 
 
 def _port_open(host: str, port: int) -> bool:
+    host = _probe_host(host)
     try:
         with socket.create_connection((host, port), timeout=0.3):
             return True
     except OSError:
         return False
+
+
+def _probe_host(host: str) -> str:
+    """Connect locally when the requested bind address is a wildcard."""
+    return {"0.0.0.0": "127.0.0.1", "::": "::1", "": "127.0.0.1"}.get(host, host)
 
 
 def _wait_port(host: str, port: int, timeout_s: float = 20.0) -> bool:
@@ -695,35 +673,187 @@ def _wait_port_closed(host: str, port: int, timeout_s: float = 5.0) -> bool:
     return not _port_open(host, port)
 
 
-def _pids_by_image(name: str) -> list[int]:
-    """Windows: PIDs for IMAGENAME; other platforms: empty."""
-    if sys.platform != "win32":
+def _path_identity(path: str | Path) -> str:
+    return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
+
+
+def _windows_command_argv(command: str) -> list[str]:
+    """Use Windows' argv parser so quoted executable paths remain exact."""
+    import ctypes
+    from ctypes import wintypes
+
+    count = ctypes.c_int()
+    parse = ctypes.windll.shell32.CommandLineToArgvW
+    parse.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+    result = parse(command, ctypes.byref(count))
+    if not result:
         return []
-    pids: list[int] = []
     try:
-        out = subprocess.check_output(
-            ["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"],
-            text=True,
-            errors="replace",
+        return [result[i] for i in range(count.value)]
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes = [wintypes.HLOCAL]
+        free.restype = wintypes.HLOCAL
+        free(result)
+
+
+def _process_snapshot() -> dict[int, tuple[str, list[str]]]:
+    """Return readable executable paths/argv, never infer identity from a name."""
+    processes: dict[int, tuple[str, list[str]]] = {}
+    if sys.platform == "win32":
+        command = (
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); "
+            "Get-CimInstance Win32_Process -ErrorAction Stop | "
+            "Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
         )
-    except Exception:  # noqa: BLE001
-        return []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line or line.startswith("INFO:"):
-            continue
-        parts = [p.strip().strip('"') for p in line.split(",")]
-        if len(parts) >= 2 and parts[0].lower() == name.lower():
+        output = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            encoding="utf-8-sig", timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        rows = json.loads(output) or []
+        for row in rows if isinstance(rows, list) else [rows]:
+            if row.get("ExecutablePath"):
+                processes[int(row["ProcessId"])] = (
+                    row["ExecutablePath"],
+                    _windows_command_argv(row.get("CommandLine") or ""),
+                )
+        return processes
+    proc = Path("/proc")
+    if proc.is_dir():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
             try:
-                pids.append(int(parts[1]))
-            except ValueError:
-                pass
-    return pids
+                executable = os.readlink(entry / "exe")
+                argv = (entry / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                processes[int(entry.name)] = (executable, [os.fsdecode(arg) for arg in argv])
+            except OSError:
+                continue  # Process exited or its identity is not readable.
+        return processes
+    # macOS: -ww prevents command truncation. comm is read separately because
+    # executable paths may contain spaces; unreadable identities stay unknown.
+    output = subprocess.check_output(["ps", "-axo", "pid="], text=True, timeout=10)
+    for pid in output.split():
+        if not pid.isdigit():
+            continue
+        try:
+            executable = subprocess.check_output(
+                ["ps", "-p", pid, "-ww", "-o", "comm="], text=True, timeout=5,
+            ).strip()
+            argv = subprocess.check_output(
+                ["ps", "-p", pid, "-ww", "-o", "args="], text=True, timeout=5,
+            ).strip()
+            if os.path.isabs(executable):
+                processes[int(pid)] = (executable, shlex.split(argv))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return processes
 
 
-def _pids_listening_on_port(port: int) -> list[int]:
-    """Best-effort: PIDs with a LISTENING socket on TCP port."""
-    pids: set[int] = set()
+def _is_our_proxy(process: tuple[str, list[str]] | None) -> bool:
+    if process is None:
+        return False
+    executable, argv = process
+    interpreters = {_path_identity(sys.executable)}
+    if not _frozen():
+        # On Windows a venv redirector launches the base interpreter; CIM
+        # reports that image while argv still points at this checkout's script.
+        interpreters.add(_path_identity(getattr(sys, "_base_executable", sys.executable)))
+    if _path_identity(executable) not in interpreters:
+        return False
+    if _frozen():
+        command = argv[1:]
+    else:
+        if len(argv) < 3 or _path_identity(argv[1]) != _path_identity(__file__):
+            return False
+        command = argv[2:]
+    return bool(command and command[0] in {"_mitmweb_fg", "web", "dump"})
+
+
+class _ListenerPids(list[int]):
+    """Owners plus uncertainty that must prevent destructive cleanup."""
+
+    def __init__(self, pids=(), *, unverified=False, ambiguous=()):
+        super().__init__(sorted(set(pids)))
+        self.unverified = unverified
+        self.ambiguous = set(ambiguous)
+
+
+def _binding_addresses(host: str) -> set:
+    host = host.strip().strip("[]")
+    if host in {"", "*"}:
+        return {ipaddress.ip_address("0.0.0.0"), ipaddress.ip_address("::")}
+    try:
+        address = ipaddress.ip_address(host)
+        return {getattr(address, "ipv4_mapped", None) or address}
+    except ValueError:
+        addresses = set()
+        for family, _, _, _, endpoint in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+            if family in (socket.AF_INET, socket.AF_INET6):
+                address = ipaddress.ip_address(endpoint[0])
+                addresses.add(getattr(address, "ipv4_mapped", None) or address)
+        if not addresses:
+            raise ValueError(f"cannot resolve bind address: {host}")
+        return addresses
+
+
+def _listener_endpoint(local: str) -> tuple[str, int] | None:
+    address, separator, port = local.rpartition(":")
+    if not separator or not address or not port.isdigit():
+        return None
+    return address.strip("[]"), int(port)
+
+
+def _binding_overlap(local: str, requested: set) -> bool | None:
+    """True: definite overlap; None: family/dual-stack ambiguity; False: separate."""
+    if local == "*":
+        # ss/lsof may omit the socket family for wildcard listeners.
+        return True if {address.version for address in requested} == {4, 6} else None
+    try:
+        address = ipaddress.ip_address(local)
+        address = getattr(address, "ipv4_mapped", None) or address
+    except ValueError:
+        return None
+    ambiguous = False
+    for target in requested:
+        if address.version == target.version:
+            if address == target or address.is_unspecified or target.is_unspecified:
+                return True
+        elif (address.version == 6 and address.is_unspecified) or (
+            target.version == 6 and target.is_unspecified
+        ):
+            # Listener listings cannot tell us whether IPV6_V6ONLY is enabled.
+            ambiguous = True
+    return None if ambiguous else False
+
+
+def _pids_listening_on_port(port: int, host: str | None = None) -> list[int]:
+    """Find owners whose local bindings overlap the requested TCP endpoint."""
+    try:
+        requested = _binding_addresses(host) if host is not None else None
+    except (OSError, ValueError):
+        return _ListenerPids(unverified=True)
+    records: list[tuple[str, int | None]] = []
+
+    def owners() -> _ListenerPids:
+        certain, ambiguous = set(), set()
+        unverified = False
+        for address, pid in records:
+            overlap = True if requested is None else _binding_overlap(address, requested)
+            if overlap is False:
+                continue
+            if not pid:
+                # Do not let a readable owner hide another unreadable socket
+                # on the same endpoint (for example, SO_REUSEPORT listeners).
+                unverified = True
+            elif overlap is True:
+                certain.add(pid)
+            else:
+                ambiguous.add(pid)
+        return _ListenerPids(certain | ambiguous, unverified=unverified, ambiguous=ambiguous - certain)
+
     if sys.platform == "win32":
         try:
             out = subprocess.check_output(
@@ -733,50 +863,57 @@ def _pids_listening_on_port(port: int) -> list[int]:
             )
         except Exception:  # noqa: BLE001
             return []
-        needle = f":{port}"
         for line in out.splitlines():
-            if "LISTENING" not in line.upper():
-                continue
-            if needle not in line:
-                continue
             # Proto  Local Address  Foreign Address  State  PID
             parts = line.split()
-            if len(parts) < 5:
+            if len(parts) < 5 or parts[3].upper() != "LISTENING":
                 continue
-            local = parts[1]
-            if not (local.endswith(needle) or local.endswith(f"]{needle}")):
+            endpoint = _listener_endpoint(parts[1])
+            if endpoint is None or endpoint[1] != port:
                 continue
             try:
-                pids.add(int(parts[-1]))
+                pid = int(parts[-1])
             except ValueError:
-                pass
-        return sorted(pids)
+                pid = None
+            records.append((endpoint[0], pid))
+        return owners()
 
     # Linux/macOS
     for cmd in (
         ["ss", "-lptn", f"sport = :{port}"],
-        ["lsof", f"-iTCP:{port}", "-sTCP:LISTEN", "-n", "-P"],
+        ["lsof", f"-iTCP:{port}", "-sTCP:LISTEN", "-n", "-P", "-Fpn"],
     ):
         try:
             out = subprocess.check_output(cmd, text=True, errors="replace")
         except Exception:  # noqa: BLE001
             continue
-        for m in re.finditer(r"(?:pid=|,|,pid=)(\d+)", out):
-            try:
-                pids.add(int(m.group(1)))
-            except ValueError:
-                pass
-        for m in re.finditer(r"\b(\d+)\b", out):
-            # lsof last columns often include PID; keep modest false positives
-            try:
-                v = int(m.group(1))
-            except ValueError:
-                continue
-            if v > 10:
-                pids.add(v)
-        if pids:
-            break
-    return sorted(pids)
+        if cmd[0] == "ss":
+            for line in out.splitlines():
+                parts = line.split()
+                # ss normally starts with LISTEN; tolerate an optional Netid.
+                state = 0 if parts and parts[0] == "LISTEN" else 1
+                if len(parts) <= state + 3 or parts[state] != "LISTEN":
+                    continue
+                endpoint = _listener_endpoint(parts[state + 3])
+                if endpoint is None or endpoint[1] != port:
+                    continue
+                pids = [int(value) for value in re.findall(r"\bpid=(\d+)\b", line)]
+                records.extend((endpoint[0], pid) for pid in pids or [None])
+        else:
+            pid = None
+            for line in out.splitlines():
+                if re.fullmatch(r"p\d+", line):
+                    pid = int(line[1:])
+                    if requested is None:
+                        records.append(("*", pid))
+                elif line.startswith("n"):
+                    endpoint = _listener_endpoint(line[1:])
+                    if endpoint is not None and endpoint[1] == port:
+                        records.append((endpoint[0], pid))
+        result = owners()
+        if result and not result.unverified and not result.ambiguous:
+            return result
+    return owners()
 
 
 def _kill_pids(pids: list[int], label: str) -> list[int]:
@@ -787,7 +924,7 @@ def _kill_pids(pids: list[int], label: str) -> list[int]:
         try:
             if sys.platform == "win32":
                 subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    ["taskkill", "/PID", str(pid), "/F"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
@@ -803,45 +940,51 @@ def _kill_pids(pids: list[int], label: str) -> list[int]:
 
 
 def _stop_existing_mitm(host: str, port: int, web_port: int) -> None:
-    """If a previous xl_stat_mitm / mitmweb is still up, kill it first."""
-    targets: set[int] = set()
-    if sys.platform == "win32":
-        targets.update(_pids_by_image("xl_stat_mitm.exe"))
-        targets.update(_pids_by_image("mitmweb.exe"))
-    targets.update(_pids_listening_on_port(port))
-    targets.update(_pids_listening_on_port(web_port))
-
-    # Parent `start` may still hold the proxy port open via child; exclude self only.
-    me = os.getpid()
-    targets.discard(me)
-    if not targets and not _port_open(host, port) and not _port_open("127.0.0.1", web_port):
+    """Stop only identified proxy listeners; preserve launchers and browsers."""
+    endpoints = [(host, port), ("127.0.0.1", web_port)]
+    endpoint_owners = [
+        _pids_listening_on_port(value, host=address) for address, value in endpoints
+    ]
+    listeners = {pid for owners in endpoint_owners for pid in owners}
+    definite = {
+        pid for owners in endpoint_owners for pid in owners
+        if pid not in getattr(owners, "ambiguous", ())
+    }
+    ambiguous = {
+        pid for owners in endpoint_owners for pid in getattr(owners, "ambiguous", ())
+    } - definite
+    if ambiguous:
+        _die(f"cannot confirm IPv4/IPv6 bind conflict for PID(s) {sorted(ambiguous)}; no process was stopped")
+    if any(getattr(owners, "unverified", False) or (
+        not owners and _port_open(address, value)
+    ) for (address, value), owners in zip(endpoints, endpoint_owners)):
+        _die("proxy/Web port is occupied but its owner cannot be verified; no process was stopped")
+    if not listeners:
         return
-
-    if targets:
-        print(
-            f"[kill] 发现旧的 xl_stat_mitm/mitmweb (PID {sorted(targets)})，先结束再启动…"
-        )
-        _kill_pids(sorted(targets), "mitm")
-    elif _port_open(host, port) or _port_open("127.0.0.1", web_port):
-        print(f"[kill] 端口 {port}/{web_port} 仍被占用，尝试清理…")
-        _kill_pids(_pids_listening_on_port(port) + _pids_listening_on_port(web_port), "port")
-
-    _wait_port_closed(host, port, timeout_s=5.0)
-    _wait_port_closed("127.0.0.1", web_port, timeout_s=5.0)
-    if _port_open(host, port) or _port_open("127.0.0.1", web_port):
-        print(
-            f"[WARN] 端口 {port}/{web_port} 仍未释放；若启动失败请手动结束占用进程。"
-        )
+    try:
+        snapshot = _process_snapshot()
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        _die(f"cannot verify proxy port owners; no process was stopped: {exc}")
+    unknown = [pid for pid in listeners if pid == os.getpid() or not _is_our_proxy(snapshot.get(pid))]
+    if unknown:
+        _die(f"proxy/Web port occupied by unrelated or unverifiable PID(s) {sorted(unknown)}; no process was stopped")
+    # Validate the complete set before terminating any listener. In particular,
+    # never terminate an old start launcher: its tree may contain the browser.
+    _kill_pids(sorted(listeners), "previous proxy")
+    if not all(_wait_port_closed(address, value, timeout_s=5.0) for address, value in endpoints):
+        _die("proxy/Web port was not released; close its owner before retrying")
 
 
 def _start_mitm_background(
-    port: int, web_port: int, *, web_token: str | None = None,
+    port: int, web_port: int, *, web_token: str | None = None, host: str = "127.0.0.1",
 ) -> subprocess.Popen:
     _ensure_mitmproxy()
     if not ADDON.is_file():
         _die(f"addon missing: {ADDON}")
     cmd = _self_argv(
         "_mitmweb_fg",
+        "--host",
+        host,
         "--port",
         str(port),
         "--web-port",
@@ -854,15 +997,10 @@ def _start_mitm_background(
         env.pop(ENV_WEB_TOKEN, None)
     env["XL_STAT_DECODE_LOG"] = str(LOG)
     env["XL_STAT_TRAFFIC_LOG_DIR"] = str(TRAFFIC_LOG_DIR)
-    # Child console must see these even if parent forgot to apply configs.
-    if not env.get(ENV_DECODE_RULES_FILE):
-        env[ENV_DECODE_RULES_FILE] = str(DECODE_RULES_USER.resolve())
-    if not env.get(ENV_RESPONSE_RULES_FILE):
-        env[ENV_RESPONSE_RULES_FILE] = str(RESPONSE_RULES_USER.resolve())
-    if not env.get(ENV_HOST_MAP_FILE):
-        env[ENV_HOST_MAP_FILE] = str(HOST_MAP_USER.resolve())
-    if not env.get(ENV_ENV_MAP_FILE):
-        env[ENV_ENV_MAP_FILE] = str(ENV_MAP_USER.resolve())
+    # The child always receives one pinned file for every section.
+    config_path = _inherited_config_path()
+    for key in CONFIG_ENV_VARS:
+        env[key] = str(config_path)
     kwargs: dict = {"cwd": str(HERE), "env": env}
     if sys.platform == "win32":
         # Separate console so mitmweb stays visible / stoppable.
@@ -875,11 +1013,13 @@ def _start_mitm_background(
     return subprocess.Popen(cmd, **kwargs)
 
 
-def _mitm_runtime_args(port: int) -> list[str]:
+def _mitm_runtime_args(port: int, host: str = "127.0.0.1") -> list[str]:
     """Shared mitmproxy options for web/dump modes."""
     return [
         "-p",
         str(port),
+        "--listen-host",
+        host,
         "-s",
         str(ADDON),
         "--set",
@@ -891,52 +1031,64 @@ def _mitm_runtime_args(port: int) -> list[str]:
     ]
 
 
-def _run_mitmweb_fg(port: int, web_port: int, *, open_browser: bool = False) -> None:
+def _mitm_runtime_options(port: int, host: str) -> dict:
+    """Reapply owned options after mitmproxy reads its user's YAML settings."""
+    return {
+        "listen_host": host,
+        "listen_port": port,
+        "scripts": [str(ADDON)],
+        "ssl_insecure": True,
+        "connection_strategy": "lazy",
+    }
+
+
+def _mitmweb_parser(options):
+    from mitmproxy.tools.cmdline import mitmweb
+
+    parser = mitmweb(options)
+    # mitmproxy's native run(extra=...) expects the dump parser's filter_args.
+    # Web mode has no positional filter, so supply an empty value locally.
+    parser.set_defaults(filter_args=[])
+    return parser
+
+
+def _run_mitmweb_fg(
+    port: int, web_port: int, *, open_browser: bool = False, host: str = "127.0.0.1",
+) -> None:
     _ensure_mitmproxy()
     if not ADDON.is_file():
         _die(f"addon missing: {ADDON}")
     # Child console (`_mitmweb_fg`) must also resolve configs itself.
     # Inherit exact paths so defaults/newer profiles cannot change the selection.
-    inherited = {
-        name: os.environ.get(env_key)
-        for name, env_key in (
-            (HOST_MAP_FILENAME, ENV_HOST_MAP_FILE),
-            (ENV_MAP_FILENAME, ENV_ENV_MAP_FILE),
-            (DECODE_RULES_FILENAME, ENV_DECODE_RULES_FILE),
-            (RESPONSE_RULES_FILENAME, ENV_RESPONSE_RULES_FILE),
-            (BROWSER_ARGS_FILENAME, ENV_BROWSER_ARGS_FILE),
-        )
-    }
-    defaults = {} if all(inherited.values()) else select_config_files()
-    config_paths = {
-        name: Path(path) if path else defaults[name]
-        for name, path in inherited.items()
-    }
+    path = _inherited_config_path()
+    config_paths = {name: path for name in CONFIG_FILENAMES}
     _resolve_and_apply_configs(config_paths=config_paths)
     _reset_decode_log()
     print(f"Addon  : {ADDON}")
     print(f"Rules  : {os.environ.get(ENV_DECODE_RULES_FILE, '')}")
     print(f"Rewrite: {os.environ.get(ENV_RESPONSE_RULES_FILE, '')}")
-    from mitmproxy.tools.main import mitmweb
+    from mitmproxy.tools.main import run
+    from mitmproxy.tools.web.master import WebMaster
 
     # mitmweb 12 requires authentication. The parent knows this per-run token
     # so it can open an authenticated UI after launching the proxied browser.
     web_token = os.environ.pop(ENV_WEB_TOKEN, "")
-    auth_args = []
+    password = ""
     if web_token:
         from argon2 import PasswordHasher
 
-        auth_args = ["--set", f"web_password={PasswordHasher().hash(web_token)}"]
-    sys.argv = [
-        "mitmweb",
-        *_mitm_runtime_args(port),
-        "--set",
-        f"web_port={web_port}",
-        "--set",
-        f"web_open_browser={'true' if open_browser else 'false'}",
-        *auth_args,
-    ]
-    mitmweb()
+        password = PasswordHasher().hash(web_token)
+    controlled = {
+        **_mitm_runtime_options(port, host),
+        "web_host": "127.0.0.1",
+        "web_port": web_port,
+        "web_open_browser": open_browser,
+        "web_password": password,
+    }
+    sys.argv = ["mitmweb", *_mitm_runtime_args(port, host)]
+    # extra is applied after native config.yaml/config.yml and CLI processing,
+    # while retaining mitmproxy's existing confdir and trusted CA certificate.
+    run(WebMaster, _mitmweb_parser, sys.argv[1:], extra=lambda _args: controlled)
 
 
 def _require_browser(browser: Path) -> Path:
@@ -1006,8 +1158,13 @@ def merge_browser_args(config_args: list[str], cli_args: list[str]) -> list[str]
 
 
 def _browser_already_running(browser: Path) -> list[int]:
-    """Return PIDs of existing processes that look like this browser (Windows)."""
-    return _pids_by_image(browser.name)
+    """Match the actual executable, not other installations with the same name."""
+    try:
+        snapshot = _process_snapshot()
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        _die(f"cannot inspect browser processes safely: {exc}")
+    target = _path_identity(browser)
+    return sorted(pid for pid, (executable, _) in snapshot.items() if _path_identity(executable) == target)
 
 
 def _stop_existing_browser(browser: Path) -> None:
@@ -1018,15 +1175,7 @@ def _stop_existing_browser(browser: Path) -> None:
     print(
         f"[kill] 检测到已有 {browser.name} (PID {existing})，先结束再启动…"
     )
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/IM", browser.name, "/T", "/F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    else:
-        _kill_pids(existing, browser.name)
+    _kill_pids(existing, str(browser))
     deadline = time.time() + 8.0
     while time.time() < deadline:
         if not _browser_already_running(browser):
@@ -1034,7 +1183,7 @@ def _stop_existing_browser(browser: Path) -> None:
         time.sleep(0.2)
     left = _browser_already_running(browser)
     if left:
-        print(f"[WARN] {browser.name} 仍未退出 (PID {left})，代理环境可能无法生效。")
+        _die(f"{browser} has not exited (PID {left}); no replacement browser was launched")
 
 
 def _launch_browser(
@@ -1045,12 +1194,19 @@ def _launch_browser(
     web_port: int = DEFAULT_WEB_PORT,
     *,
     env_map_path: Path | None = None,
-) -> subprocess.Popen:
+    close_existing: bool = True,
+) -> subprocess.Popen | None:
     browser = _require_browser(browser)
     env, applied, env_path = _apply_proxy_env(
-        host, port, web_port, env_map_path=env_map_path,
+        _probe_host(host), port, web_port, env_map_path=env_map_path,
     )
-    _stop_existing_browser(browser)
+    if close_existing:
+        _stop_existing_browser(browser)
+    elif _browser_already_running(browser):
+        print("[keep] Existing browser preserved; no replacement process launched.")
+        print("[WARN] env_map and browser args cannot be applied to an existing process. "
+              "Only traffic already configured to use this proxy can be captured.")
+        return None
     # Callers have already consumed the tool separator and merged configured
     # arguments. Any remaining `--` belongs to the target program itself.
     browser_argv = [str(browser), *(extra_args or [])]
@@ -1071,7 +1227,7 @@ def _wait_launched_exe_exit(
     """Block until the launched browser has exited, then return."""
     name = browser.name
     print(f"等待 {name} 退出（关闭浏览器后本工具会自动退出）...")
-    if sys.platform == "win32":
+    if sys.platform == "win32" or launched is None:
         appear_deadline = time.time() + appear_timeout_s
         seen = False
         while time.time() < appear_deadline:
@@ -1106,15 +1262,27 @@ def _stop_mitm_child(
     port: int,
     web_port: int,
 ) -> None:
-    print("浏览器已退出，正在结束 mitmweb...")
-    _stop_existing_mitm(host, port, web_port)
+    print("正在结束本次启动的 mitmweb...")
     if mitm_proc.poll() is None:
         try:
-            mitm_proc.terminate()
+            if sys.platform == "win32":
+                # This handle is exclusively the _mitmweb_fg child created by
+                # this launcher (never a start launcher/browser). Include its
+                # venv redirector child, which otherwise survives terminate().
+                result = subprocess.run(
+                    ["taskkill", "/PID", str(mitm_proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=5,
+                )
+                if result.returncode:
+                    mitm_proc.terminate()
+            else:
+                mitm_proc.terminate()
             mitm_proc.wait(timeout=5)
         except Exception:  # noqa: BLE001
             try:
                 mitm_proc.kill()
+                mitm_proc.wait(timeout=5)
             except Exception:  # noqa: BLE001
                 pass
     print("已退出。")
@@ -1135,11 +1303,11 @@ def cmd_start(args: argparse.Namespace) -> None:
     print(f"Web UI  : http://127.0.0.1:{web_port}")
     print(f"Log     : {LOG}")
     print(f"Traffic : {TRAFFIC_LOG_DIR / '<host>.log'}")
-    config_paths = _resolve_and_apply_configs(
-        config_paths=select_config_files(browser, getattr(args, "exe_index", None)),
-    )
-    config_args, _ = load_browser_args_beside_exe(config_paths[BROWSER_ARGS_FILENAME])
-    browser_args = merge_browser_args(config_args, getattr(args, "browser_args", None) or [])
+    cli_args = getattr(args, "browser_args", None) or []
+    config_paths = _resolve_and_apply_configs(config_paths=resolve_runtime_config_files(
+        browser, getattr(args, "exe_index", None), cli_args,
+    ))
+    browser_args = _runtime_browser_args(config_paths, cli_args)
     if browser_args:
         print(f"Args    : {browser_args}")
     print()
@@ -1147,57 +1315,55 @@ def cmd_start(args: argparse.Namespace) -> None:
     _stop_existing_mitm(host, port, web_port)
 
     web_token = secrets.token_urlsafe(32)
-    mitm_proc = _start_mitm_background(port, web_port, web_token=web_token)
-    if not _wait_port(host, port, timeout_s=25):
-        if mitm_proc.poll() is not None:
-            _die(
-                "mitmweb exited early — try: "
-                + ("xl_stat_mitm.exe web" if _frozen() else "python xl_stat_mitm.py web")
-            )
-        _die(f"timeout waiting for proxy on {host}:{port}")
-    print("Proxy is up.")
-
-    # IMPORTANT: launch browser WITH proxy env BEFORE opening mitmweb UI.
-    # On this machine the default browser is often XunleiBrowser; if we
-    # webbrowser.open() first, Chromium starts without proxy env and the
-    # later proxied launch is swallowed by the single-instance process.
-    launched = _launch_browser(
-        browser, host, port, browser_args, web_port=web_port,
-        env_map_path=config_paths[ENV_MAP_FILENAME],
-    )
-
-    ui = f"http://127.0.0.1:{web_port}/?token={urllib.parse.quote(web_token)}"
-    print(f"mitmweb UI: {ui}")
+    mitm_proc = _start_mitm_background(port, web_port, web_token=web_token, host=host)
     try:
-        webbrowser.open(ui)
-    except Exception:  # noqa: BLE001
-        pass
+        if not _wait_port(host, port, timeout_s=25):
+            if mitm_proc.poll() is not None:
+                _die(
+                    "mitmweb exited early — try: "
+                    + ("xl_stat_mitm.exe web" if _frozen() else "python xl_stat_mitm.py web")
+                )
+            _die(f"timeout waiting for proxy on {host}:{port}")
+        print("Proxy is up.")
 
-    print()
-    print("Done. Watch mitmweb UI, xl_stat_logs\\xl_stat_decoded.log, or xl_stat_logs\\<host>.log")
-    print("关闭浏览器后，本工具会自动退出。")
-    try:
+        # Apply proxy env before opening the UI: the default browser may be
+        # Chromium, whose existing process would otherwise swallow this launch.
+        launched = _launch_browser(
+            browser, _probe_host(host), port, browser_args, web_port=web_port,
+            env_map_path=config_paths[ENV_MAP_FILENAME],
+            close_existing=not getattr(args, "no_close_browser", False),
+        )
+        ui = f"http://127.0.0.1:{web_port}/?token={urllib.parse.quote(web_token)}"
+        print(f"mitmweb UI: {ui}")
+        try:
+            webbrowser.open(ui)
+        except Exception:  # noqa: BLE001
+            pass
+        print()
+        print("Done. Watch mitmweb UI, xl_stat_logs\\xl_stat_decoded.log, or xl_stat_logs\\<host>.log")
+        print("关闭浏览器后，本工具会自动退出。")
         _wait_launched_exe_exit(browser, launched)
     except KeyboardInterrupt:
         print("Interrupted.")
-    _stop_mitm_child(mitm_proc, host, port, web_port)
+    finally:
+        _stop_mitm_child(mitm_proc, host, port, web_port)
 
 
 def cmd_web(args: argparse.Namespace) -> None:
     os.environ.pop(ENV_WEB_TOKEN, None)
     print("=== mitmweb only ===")
-    print(f"Proxy : 127.0.0.1:{args.port}")
+    print(f"Proxy : {args.host}:{args.port}")
     print(f"Web UI: http://127.0.0.1:{args.web_port}")
     print(f"Log     : {LOG}")
     print(f"Traffic : {TRAFFIC_LOG_DIR / '<host>.log'}")
     _resolve_and_apply_configs(args)
-    _stop_existing_mitm("127.0.0.1", args.port, args.web_port)
-    _run_mitmweb_fg(args.port, args.web_port, open_browser=args.open_browser)
+    _stop_existing_mitm(args.host, args.port, args.web_port)
+    _run_mitmweb_fg(args.port, args.web_port, open_browser=args.open_browser, host=args.host)
 
 
 def cmd_mitmweb_fg(args: argparse.Namespace) -> None:
     # Spawned by `start` into a new console — must load configs here.
-    _run_mitmweb_fg(args.port, args.web_port)
+    _run_mitmweb_fg(args.port, args.web_port, host=args.host)
 
 
 def cmd_dump(args: argparse.Namespace) -> None:
@@ -1206,28 +1372,25 @@ def cmd_dump(args: argparse.Namespace) -> None:
         _die(f"addon missing: {ADDON}")
     _resolve_and_apply_configs(args)
     _reset_decode_log()
-    from mitmproxy.tools.main import mitmdump
+    from mitmproxy.tools.cmdline import mitmdump
+    from mitmproxy.tools.dump import DumpMaster
+    from mitmproxy.tools.main import run
 
-    sys.argv = ["mitmdump", *_mitm_runtime_args(args.port)]
-    print(f"mitmdump on {args.port}, log → {LOG} / {TRAFFIC_LOG_DIR}")
-    mitmdump()
+    sys.argv = ["mitmdump", *_mitm_runtime_args(args.port, args.host)]
+    print(f"mitmdump on {args.host}:{args.port}, log → {LOG} / {TRAFFIC_LOG_DIR}")
+    controlled = _mitm_runtime_options(args.port, args.host)
+    run(DumpMaster, mitmdump, sys.argv[1:], extra=lambda _args: controlled)
 
 
 def cmd_browser_only(args: argparse.Namespace) -> None:
     browser = resolve_browser(getattr(args, "browser", None))
     browser = _require_browser(browser)
-    # Resolve the index once across all types, but browser-only mode must not
-    # require valid proxy/addon configs or materialize their defaults.
-    files = _profile_files()
-    exe_index = _resolve_config_index(files, browser, getattr(args, "exe_index", None))
-    env_map_path = _select_config_file(ENV_MAP_FILENAME, files, browser, exe_index)
-    browser_args_path = _select_config_file(BROWSER_ARGS_FILENAME, files, browser, exe_index)
-    load_env_map_beside_exe(env_map_path)
-    config_args, _ = load_browser_args_beside_exe(browser_args_path)
-    browser_args = merge_browser_args(config_args, getattr(args, "browser_args", None) or [])
-    os.environ[ENV_ENV_MAP_FILE] = str(env_map_path.resolve())
-    os.environ[ENV_BROWSER_ARGS_FILE] = str(browser_args_path.resolve())
-    print(f"Browser args config: {browser_args_path}")
+    cli_args = getattr(args, "browser_args", None) or []
+    config_paths = _resolve_and_apply_configs(config_paths=resolve_runtime_config_files(
+        browser, getattr(args, "exe_index", None), cli_args,
+    ))
+    env_map_path = config_paths[ENV_MAP_FILENAME]
+    browser_args = _runtime_browser_args(config_paths, cli_args)
     _launch_browser(
         browser,
         args.host,
@@ -1235,7 +1398,14 @@ def cmd_browser_only(args: argparse.Namespace) -> None:
         browser_args,
         web_port=DEFAULT_WEB_PORT,
         env_map_path=env_map_path,
+        close_existing=not getattr(args, "no_close_browser", False),
     )
+
+
+def cmd_config(args: argparse.Namespace) -> None:
+    """Create/validate the selected profile without launching any process."""
+    paths = _resolve_and_apply_configs(args)
+    print(f"Config valid: {paths[HOST_MAP_FILENAME]}")
 
 
 def decode_data_list(raw: str) -> str:
@@ -1309,9 +1479,11 @@ def build_parser() -> argparse.ArgumentParser:
             "\n"
             "Tool options use --key=value (e.g. --browser=PATH, --port=8866).\n"
             "Configs auto-loaded next to exe:\n"
-            "  <EXE>_<INDEX>_<config>.json -> <EXE>_<config>.json -> <config>.json\n"
+            "  <EXE>_<INDEX>_config.json / <EXE>_config.json / config.json\n"
             "  INDEX: positive integer or name, e.g. 1, test, online\n"
-            "  config: host_map / env_map / decode_rules / response_rules / browser_args\n"
+            "  One independent file contains all five config sections.\n"
+            "  Missing profiles are created from unified templates.\n"
+            "  xl_stat_mitm.exe config --exe=PATH --exe-index=test --target-flag\n"
             "Other --key=value args are forwarded to the browser.\n"
         ),
     )
@@ -1344,12 +1516,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT)
     s.add_argument("--web-port", type=int, default=DEFAULT_WEB_PORT)
+    s.add_argument(
+        "--no-close-browser", action="store_true",
+        help="preserve an existing browser; env_map only applies to a new process",
+    )
     _add_browser_arg(s)
     _add_config_index_arg(s)
     _add_browser_passthrough(s)
     s.set_defaults(func=cmd_start)
 
     s = sub.add_parser("browser", help="only set env + launch browser")
+    s.add_argument(
+        "--no-close-browser", action="store_true",
+        help="preserve an existing browser; env_map only applies to a new process",
+    )
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT)
     _add_browser_arg(s)
@@ -1357,7 +1537,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_browser_passthrough(s)
     s.set_defaults(func=cmd_browser_only)
 
+    s = sub.add_parser("config", help="create or validate a unified config without starting processes")
+    _add_browser_arg(s)
+    _add_config_index_arg(s)
+    _add_browser_passthrough(s)
+    s.set_defaults(func=cmd_config)
+
     s = sub.add_parser("web", help="mitmweb foreground only")
+    s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT)
     s.add_argument("--web-port", type=int, default=DEFAULT_WEB_PORT)
     s.add_argument("--open-browser", action="store_true")
@@ -1366,11 +1553,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_web)
 
     s = sub.add_parser("_mitmweb_fg", help=argparse.SUPPRESS)
+    s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT)
     s.add_argument("--web-port", type=int, default=DEFAULT_WEB_PORT)
     s.set_defaults(func=cmd_mitmweb_fg)
 
     s = sub.add_parser("dump", help="mitmdump only")
+    s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT)
     _add_browser_arg(s)
     _add_config_index_arg(s)
@@ -1390,9 +1579,9 @@ def _parse_browser_command(
     parser: argparse.ArgumentParser, argv: list[str],
 ) -> argparse.Namespace:
     """Extract exact tool options, leaving target argv in its original order."""
-    value_options = {
-        "--host", "--port", "--browser", "--exe", "--path", "--exe-index",
-    }
+    value_options = {"--browser", "--exe", "--path", "--exe-index"}
+    if argv[0] != "config":
+        value_options.update(("--host", "--port"))
     if argv[0] == "start":
         value_options.add("--web-port")
     tool_args = [argv[0]]
@@ -1411,7 +1600,7 @@ def _parse_browser_command(
             if "=" not in arg and index + 1 < len(argv):
                 index += 1
                 tool_args.append(argv[index])
-        elif arg in ("-h", "--help"):
+        elif (name == "--no-close-browser" and argv[0] != "config") or arg in ("-h", "--help"):
             tool_args.append(arg)
         else:
             browser_args.append(arg)
@@ -1430,6 +1619,7 @@ def main(argv: list[str] | None = None) -> None:
         "install",
         "start",
         "browser",
+        "config",
         "web",
         "_mitmweb_fg",
         "dump",
@@ -1442,8 +1632,8 @@ def main(argv: list[str] | None = None) -> None:
         argv = ["start", *argv]
 
     parser = build_parser()
-    # start/browser: preserve unknown options and their separate values exactly.
-    if argv and argv[0] in ("start", "browser"):
+    # Preserve target options and their separate values exactly.
+    if argv and argv[0] in ("start", "browser", "config"):
         args = _parse_browser_command(parser, argv)
     else:
         args = parser.parse_args(argv)

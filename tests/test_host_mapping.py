@@ -234,18 +234,18 @@ class HostMapRoutingTest(unittest.TestCase):
 class HostMapFileTest(unittest.TestCase):
     def test_grouped_file_is_pinned_and_cached_until_restart(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            selected = Path(directory) / "Browser_test_host_map.json"
-            selected.write_text('{"hosts": {"a.example": "127.0.0.1"}}', encoding="utf-8")
+            selected = Path(directory) / "Browser_test_config.json"
+            selected.write_text('{"host_map":{"hosts": {"a.example": "127.0.0.1"}}}', encoding="utf-8")
             with mock.patch.dict(addon.os.environ, {addon._HOST_MAP_FILE_ENV: str(selected)}), mock.patch.object(addon, "_HOST_MAP", None), mock.patch.object(addon.ctx, "log", mock.Mock(), create=True):
                 first = addon.get_host_map()
-                selected.write_text('{"hosts": {}}', encoding="utf-8")
+                selected.write_text('{"host_map":{"hosts": {}}}', encoding="utf-8")
                 self.assertIs(addon.get_host_map(), first)
                 self.assertEqual(first.resolve("a.example"), ("a.example", "127.0.0.1"))
 
     def test_invalid_default_file_is_not_silently_replaced_with_builtins(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "host_map.json").write_text('{"hosts": {"a.example": "oops.example"}}', encoding="utf-8")
+            (root / "config.json").write_text('{"host_map":{"hosts": {"a.example": "oops.example"}}}', encoding="utf-8")
             with mock.patch.dict(addon.os.environ, {addon._HOST_MAP_FILE_ENV: ""}), mock.patch.object(addon, "_HOST_MAP", None), mock.patch.object(addon, "_exe_dir", return_value=root):
                 with self.assertRaises(exceptions.OptionsError):
                     addon.get_host_map()

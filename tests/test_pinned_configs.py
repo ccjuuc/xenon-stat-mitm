@@ -19,11 +19,13 @@ class PinnedConfigsTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.host_path = self.root / "Browser_2_host_map.json"
-        self.rules_path = self.root / "Browser_2_decode_rules.json"
+        self.host_path = self.root / "Browser_hosts_config.json"
+        self.rules_path = self.root / "Browser_rules_config.json"
         self.mtime_ns = 1_700_000_000_000_000_000
-        self.write(self.root / "host_map.json", {"api.example.com": "other-environment.example.com"})
-        self.write(self.root / "decode_rules.json", {"rules": [{"name": "other-environment"}]})
+        self.write(self.root / "config.json", {
+            "host_map": {"host_rewrite": {"api.example.com": "other-environment.example.com"}},
+            "decode_rules": {"rules": [{"name": "other-environment"}]},
+        })
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(mock.patch.dict(os.environ))
@@ -42,6 +44,10 @@ class PinnedConfigsTest(unittest.TestCase):
         self.write_text(path, json.dumps(value))
 
     def write_text(self, path: Path, content: str) -> None:
+        if path == self.host_path:
+            content = '{"host_map":' + content + '}'
+        elif path == self.rules_path:
+            content = '{"decode_rules":' + content + '}'
         path.write_text(content, encoding="utf-8")
         self.mtime_ns += 1_000_000_000
         os.utime(path, ns=(self.mtime_ns, self.mtime_ns))
@@ -191,16 +197,13 @@ class PinnedConfigsTest(unittest.TestCase):
         self.write(self.rules_path, [])
         addon.configure(set())
 
-    def test_unpinned_addon_retains_shared_and_builtin_defaults(self) -> None:
+    def test_unpinned_addon_keeps_last_valid_unified_rules_after_deletion(self) -> None:
         self.assertEqual(addon.get_host_map(), HostMapConfig(
             hosts={}, host_rewrite={"api.example.com": "other-environment.example.com"},
         ))
         self.assertEqual(addon.get_decode_rules(), [{"name": "other-environment"}])
-        (self.root / "host_map.json").unlink()
-        (self.root / "decode_rules.json").unlink()
-        with mock.patch.object(addon, "_HOST_MAP", None):
-            self.assertEqual(addon.get_host_map(), parse_host_map(addon._DEFAULT_HOST_MAP))
-        self.assertEqual(addon.get_decode_rules(), addon._DEFAULT_DECODE_RULES)
+        (self.root / "config.json").unlink()
+        self.assertEqual(addon.get_decode_rules(), [{"name": "other-environment"}])
 
 
 if __name__ == "__main__":

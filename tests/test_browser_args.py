@@ -19,21 +19,11 @@ class BrowserArgsTest(unittest.TestCase):
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.browser = self.root / "XunleiBrowser.exe"
         self.browser.touch()
-        self.shared = {}
-        for prefix, filename, value in (
-            ("HOST_MAP", "host_map.json", {}),
-            ("ENV_MAP", "env_map.json", {"ARGS_TEST_PROFILE": "shared"}),
-            ("DECODE_RULES", "decode_rules.json", {"rules": []}),
-            ("RESPONSE_RULES", "response_rules.json", {"rules": []}),
-            ("BROWSER_ARGS", "browser_args.json", {}),
-        ):
-            path = self.write(filename, value)
-            self.shared[filename] = path
-            self.stack.enter_context(mock.patch.object(tool, prefix + "_USER", path))
-            self.stack.enter_context(mock.patch.object(
-                tool, prefix + "_BUNDLED", self.root / "bundled" / filename,
-            ))
+        self.shared = self.write("config.json", {
+            "env_map": {"ARGS_TEST_PROFILE": "shared"}, "browser_args": {"args": []},
+        })
         self.stack.enter_context(mock.patch.object(tool, "HERE", self.root))
+        self.stack.enter_context(mock.patch.object(tool, "_resource_dir", return_value=self.root / "bundled"))
         self.stack.enter_context(mock.patch.dict(os.environ))
         for key in (
             tool.ENV_HOST_MAP_FILE, tool.ENV_ENV_MAP_FILE,
@@ -58,7 +48,9 @@ class BrowserArgsTest(unittest.TestCase):
         return path
 
     def profile(self, index: str | int, args: list[str] | None = None) -> Path:
-        return self.write(f"XunleiBrowser_{index}_browser_args.json", {"args": args or []})
+        return self.write(f"XunleiBrowser_{index}_config.json", {
+            "env_map": {"ARGS_TEST_PROFILE": "selected"}, "browser_args": {"args": args or []},
+        })
 
     def launch(self, command: str, *args: str, index: str | int = "test") -> list[str]:
         self.spawn.reset_mock()
@@ -156,70 +148,59 @@ class BrowserArgsTest(unittest.TestCase):
             "--cli-literal", "CLI file with spaces",
         ])
 
-    def test_named_profile_is_whole_file_and_empty_online_disables_shared_args(self) -> None:
-        self.write("browser_args.json", {"args": ["--shared"]})
-        self.write("XunleiBrowser_browser_args.json", {"args": ["--process"]})
-        selected = self.profile("test", ["--test"])
-        online = self.write("XunleiBrowser_online_browser_args.json", {})
+    def test_named_profile_is_independent_and_empty_online_disables_defaults(self) -> None:
+        self.write("config.json", {"browser_args": {"args": ["--shared"]}})
+        self.write("XunleiBrowser_config.json", {"browser_args": {"args": ["--process"]}})
+        self.profile("test", ["--test"])
+        online = self.write("XunleiBrowser_online_config.json", {})
         self.profile(99, ["--numeric"])
         self.assertEqual(self.launch("browser"), [str(self.browser), "--test"])
         self.assertEqual(self.launch("browser", index="online"), [str(self.browser)])
         self.assertEqual(tool.load_browser_args_beside_exe(online), ([], online))
-        selected.unlink()
-        self.assertEqual(self.launch("browser"), [str(self.browser), "--process"])
-        (self.root / "XunleiBrowser_browser_args.json").unlink()
-        self.assertEqual(self.launch("browser"), [str(self.browser), "--shared"])
 
     def test_profiles_are_case_insensitive_and_other_executables_do_not_leak(self) -> None:
-        selected = self.write("XUNLEIBROWSER_TEST_BROWSER_ARGS.JSON", {"args": ["--selected"]})
-        self.write("Other_test_browser_args.json", {"args": ["--wrong"]})
-        self.assertEqual(tool.select_config_files(self.browser, "TeSt")["browser_args.json"], selected)
+        selected = self.write("XUNLEIBROWSER_TEST_CONFIG.JSON", {"browser_args": {"args": ["--selected"]}})
+        self.write("Other_test_config.json", {"browser_args": {"args": ["--wrong"]}})
+        self.assertEqual(set(tool.select_config_files(self.browser, "TeSt").values()), {selected})
         self.assertEqual(self.launch("browser", index="TeSt"), [str(self.browser), "--selected"])
 
-    def test_args_profile_determines_one_auto_index_for_all_five_configs(self) -> None:
-        self.write("XunleiBrowser_2_env_map.json", {"ARGS_TEST_PROFILE": "old"})
-        self.write("XunleiBrowser_2_host_map.json", {"old.invalid": "192.0.2.1"})
+    def test_numeric_index_selects_one_whole_config(self) -> None:
         self.profile(2, ["--old"])
         newest = self.profile(3, ["--latest"])
         self.profile("test", ["--named"])
         paths = tool.select_config_files(self.browser)
-        self.assertEqual(paths, {**self.shared, "browser_args.json": newest})
+        self.assertEqual(set(paths.values()), {newest})
         tool.main(["browser", f"--exe={self.browser}"])
         self.assertEqual(self.spawn.call_args.args[0], [str(self.browser), "--latest"])
-        self.assertEqual(self.spawn.call_args.kwargs["env"]["ARGS_TEST_PROFILE"], "shared")
+        self.assertEqual(self.spawn.call_args.kwargs["env"]["ARGS_TEST_PROFILE"], "selected")
 
-    def test_newer_non_args_profile_moves_args_selection_to_shared(self) -> None:
+    def test_newer_profile_without_args_disables_other_environment_args(self) -> None:
         self.profile(2, ["--wrong-environment"])
-        self.write("browser_args.json", {"args": ["--shared"]})
-        self.write("XunleiBrowser_3_response_rules.json", {"rules": []})
+        self.write("config.json", {"browser_args": {"args": ["--shared"]}})
+        self.write("XunleiBrowser_3_config.json", {"response_rules": {"rules": []}})
         tool.main(["browser", f"--exe={self.browser}"])
-        self.assertEqual(self.spawn.call_args.args[0], [str(self.browser), "--shared"])
+        self.assertEqual(self.spawn.call_args.args[0], [str(self.browser)])
 
     def test_jsonc_bom_and_trailing_commas_preserve_values(self) -> None:
-        path = self.root / "XunleiBrowser_test_browser_args.json"
+        path = self.root / "XunleiBrowser_test_config.json"
         configured = [
             "--enable-logging", "--url=https://example.invalid/a//b",
-            '--json={"a":"value,}","b":"value,]"}',
-            "--pattern=/*literal*/", "--user-data-dir=C:\\profile\\data",
+            '--json={"a":"value,}","b":"value,]"}', "--pattern=/*literal*/",
         ]
         path.write_text(
-            '{// browser flags\n"args": [/* values are data */'
-            + ",".join(json.dumps(value) for value in configured) + ",],}",
+            '{// browser flags\n"browser_args":{"args":[/* data */'
+            + ",".join(json.dumps(value) for value in configured) + ",],},}",
             encoding="utf-8-sig",
         )
         self.assertEqual(self.launch("browser"), [str(self.browser), *configured])
 
     def test_invalid_selected_args_stop_both_commands_before_process_changes(self) -> None:
         selected = self.profile("test")
-        self.write("browser_args.json", {"args": ["--must-not-fallback"]})
-        for content in (
-            "{broken", "null", "[]", '{"args": null}', '{"args": "--flag"}',
-            '{"args": [null]}', '{"args": [42]}', '{"args": [true]}',
-            '{"args": ["--bad\\u0000flag"]}', '{"argz": ["--typo"]}',
-        ):
-            selected.write_text(content, encoding="utf-8")
+        for invalid in (None, [], {"args": None}, {"args": "--flag"}, {"args": [None]},
+                        {"args": [42]}, {"args": [True]}, {"args": ["--bad\x00flag"]}, {"argz": []}):
+            selected.write_text(json.dumps({"browser_args": invalid}), encoding="utf-8")
             for command in ("start", "browser"):
-                with self.subTest(content=content, command=command):
+                with self.subTest(invalid=invalid, command=command):
                     self.spawn.reset_mock()
                     with self.assertRaises(SystemExit):
                         self.launch(command)
@@ -229,34 +210,63 @@ class BrowserArgsTest(unittest.TestCase):
                     self.spawn.assert_not_called()
         self.assertIn(str(selected), self.errors.getvalue())
 
-    def test_removed_selected_config_does_not_fall_back(self) -> None:
+    def test_removed_pinned_config_does_not_fall_back(self) -> None:
         selected = self.profile("test", ["--selected"])
-        self.write("browser_args.json", {"args": ["--shared"]})
         selected.unlink()
         with self.assertRaises(SystemExit):
             tool.load_browser_args_beside_exe(selected)
 
-    def test_missing_shared_file_creates_empty_default_without_changing_profiles(self) -> None:
-        self.shared["browser_args.json"].unlink()
-        self.profile("online")
+    def test_missing_default_creates_only_unified_config(self) -> None:
+        self.shared.unlink()
         args, path = tool.load_browser_args_beside_exe()
-        self.assertEqual((args, path), ([], self.shared["browser_args.json"]))
-        self.assertTrue(path.is_file())
-        self.assertEqual(self.launch("browser"), [str(self.browser)])
+        self.assertEqual((args, path), ([], self.shared))
+        self.assertEqual(list(self.root.glob("*.json")), [self.shared])
 
-    def test_browser_only_ignores_invalid_proxy_configs(self) -> None:
-        self.profile("test", ["--browser-only"])
-        for filename in ("host_map.json", "decode_rules.json", "response_rules.json"):
-            self.shared[filename].unlink()
-            (self.root / f"XunleiBrowser_test_{filename}").write_text("{broken", encoding="utf-8")
-        self.assertEqual(self.launch("browser"), [str(self.browser), "--browser-only"])
-        for filename in ("host_map.json", "decode_rules.json", "response_rules.json"):
-            self.assertFalse(self.shared[filename].exists())
+    def test_browser_only_rejects_invalid_other_sections_before_launch(self) -> None:
+        self.write("XunleiBrowser_test_config.json", {
+            "browser_args": {"args": ["--browser-only"]}, "response_rules": {"rules": "bad"},
+        })
+        with self.assertRaises(SystemExit):
+            self.launch("browser")
+        self.spawn.assert_not_called()
+
+    def test_no_close_browser_preserves_existing_process_and_skips_launch(self) -> None:
+        for command in ("", "start", "browser"):
+            with self.subTest(command=command):
+                self.stop_browser.reset_mock()
+                self.spawn.reset_mock()
+                with mock.patch.object(tool, "_browser_already_running", return_value=[1234]):
+                    tool.main([
+                        *([command] if command else []), f"--exe={self.browser}",
+                        "--no-close-browser",
+                    ])
+                self.stop_browser.assert_not_called()
+                self.spawn.assert_not_called()
+
+    def test_no_close_browser_launches_with_environment_when_not_running(self) -> None:
+        self.profile("test", ["--configured"])
+        for command in ("start", "browser"):
+            with self.subTest(command=command):
+                self.stop_browser.reset_mock()
+                with mock.patch.object(tool, "_browser_already_running", return_value=[]):
+                    argv = self.launch(command, "--no-close-browser", "--enable-logging")
+                self.stop_browser.assert_not_called()
+                self.assertEqual(argv, [str(self.browser), "--configured", "--enable-logging"])
+                self.assertEqual(self.spawn.call_args.kwargs["env"]["ARGS_TEST_PROFILE"], "selected")
+
+    def test_default_still_stops_browser_and_separator_can_forward_same_flag(self) -> None:
+        self.profile("test")
+        argv = self.launch("browser", "--", "--no-close-browser")
+        self.stop_browser.assert_called_once_with(self.browser)
+        self.assertEqual(argv, [str(self.browser), "--no-close-browser"])
 
     def test_edit_applies_to_next_launch_in_same_python_process(self) -> None:
         selected = self.profile("test", ["--remote-debugging-port=9223"])
         self.assertEqual(self.launch("browser"), [str(self.browser), "--remote-debugging-port=9223"])
-        selected.write_text('{"args":["--remote-debugging-port=9444"]}', encoding="utf-8")
+        selected = self.root / "XunleiBrowser_test_config.json"
+        document = json.loads(selected.read_text(encoding="utf-8"))
+        document["browser_args"] = {"args": ["--remote-debugging-port=9444"]}
+        selected.write_text(json.dumps(document), encoding="utf-8")
         self.assertEqual(self.launch("browser"), [str(self.browser), "--remote-debugging-port=9444"])
 
 

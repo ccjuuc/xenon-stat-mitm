@@ -60,12 +60,12 @@ if errorlevel 8 (
   echo [ERROR] Could not update runtime. Close xl_stat_mitm and retry.
   exit /b 1
 )
-robocopy "build\package\xl_stat_mitm" "dist\xl_stat_mitm" /E /XD _internal /R:0 /W:0 /NFL /NDL /NJH /NJS
+robocopy "build\package\xl_stat_mitm" "dist\xl_stat_mitm" /E /XD _internal /XF *.json /R:0 /W:0 /NFL /NDL /NJH /NJS
 if errorlevel 8 (
   echo [ERROR] Could not update program. Close xl_stat_mitm and retry.
   exit /b 1
 )
-for %%F in (host_map.json env_map.json decode_rules.json response_rules.json browser_args.json XunleiBrowser_test_browser_args.json XunleiBrowser_online_browser_args.json) do (
+for %%F in (config.json XunleiBrowser_test_config.json XunleiBrowser_online_config.json) do (
   if not exist "dist\xl_stat_mitm\%%F" (
     copy /y "%%F" "dist\xl_stat_mitm\%%F" >nul
     if errorlevel 1 exit /b 1
@@ -77,13 +77,9 @@ echo Share this folder (exe + _internal + configs):
 echo   %~dp0dist\xl_stat_mitm\
 echo.
 dir "dist\xl_stat_mitm\xl_stat_mitm.exe"
-dir "dist\xl_stat_mitm\host_map.json"
-dir "dist\xl_stat_mitm\env_map.json"
-dir "dist\xl_stat_mitm\decode_rules.json"
-dir "dist\xl_stat_mitm\response_rules.json"
-dir "dist\xl_stat_mitm\browser_args.json"
-dir "dist\xl_stat_mitm\XunleiBrowser_test_browser_args.json"
-dir "dist\xl_stat_mitm\XunleiBrowser_online_browser_args.json"
+for %%F in (config.json XunleiBrowser_test_config.json XunleiBrowser_online_config.json) do (
+  if exist "dist\xl_stat_mitm\%%F" dir "dist\xl_stat_mitm\%%F"
+)
 exit /b 0
 
 :TRY_WHERE
